@@ -1,0 +1,306 @@
+# Foundation (Server) Implementation Plan
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development to implement this plan task-by-task (one implementer and one reviewer per task). Steps use checkbox (`- [ ]`) syntax for tracking.
+
+## ملخص لصاحب المشروع
+
+هذه الخطة تبني **الخادم** في المرحلة 1: الحسابات والأدوار وعزل المؤسسات والموافقات وسجل الاطلاع والنسخ الاحتياطي والمراقبة. لا تظهر فيها شاشات. شاشات الدخول والموافقة لها خطة ثانية بعد رسمها واعتمادها.
+
+| # | المهمة | عندما تنتهي |
+|---|---|---|
+| 1 | هيكل المشروع والفحص الآلي | كل رفع إلى GitHub يُفحص وحده |
+| 2 | هوية قاعدة البيانات وسجل الاطلاع | قاعدة البيانات تعرف من يسأل، والسجل لا يُعدّل |
+| 3 | تسجيل المريض | حساب برمز تحقق ورقم ملف |
+| 4 | الدخول والاستعادة | دخول بالهاتف أو البريد، ورمز لكل جهاز جديد |
+| 5 | الطاقم والخطوتان | لا يعمل أي موظف دون تحقق بخطوتين |
+| 6 | المؤسسات والعقود | لا تُضاف مؤسسة دون عقد ونسبة |
+| 7 | الموظفون والعزل | كل مؤسسة ترى بياناتها فقط |
+| 8 | الموافقات | طلب الطبيب وموافقة المريض 24 ساعة |
+| 9 | باب الملف الصحي | الحساسية أول معلومة طبية خلف الباب |
+| 10 | مراقبة الاطلاع | تنبيه عند اطلاع غير معتاد |
+| 11 | النسخ الاحتياطي والاستعادة | استعادة مجرّبة فعلًا |
+| 12 | مصفوفة الصلاحيات ودليل الحوادث | كل دور مُختبر ضد كل سجل |
+
+**اعتمادك للخطة يعني موافقتك على هذه المقترحات:**
+
+1. الحد الأدنى لإنشاء المريض حسابه بنفسه 18 سنة، إلى أن يؤكد المحامي. الأصغر يأتي مع ملفات العائلة.
+2. رمز تحقق عند الدخول من جهاز جديد.
+3. استعادة الحساب تحتاج إلى الهاتف **والبريد** معًا. من ليس لديه بريد يستعيده حضوريًا في مؤسسة، وتُبنى هذه الخدمة مع الاستقبال في المرحلة 3.
+4. تبقى جلسة المريض 30 يومًا، وجلسة الموظف 12 ساعة.
+5. يطلب الطبيب فتح الملف برقم ملف المريض، وينتهي الطلب بعد 15 دقيقة إن لم يوافق.
+6. تنبيه الإدارة إذا فتح شخص واحد ملفات أكثر من 30 مريضًا في ساعة.
+
+---
+
+**Goal:** A tested Laravel API in which every account, role, institution boundary, consent and record view is enforced twice (application and database) and logged once, immutably.
+
+**Architecture:** One Laravel application split into modules under `app/Modules`. Every request runs inside `Actor::run`, which opens a transaction and sets the acting user and institution as transaction-local PostgreSQL settings; row-level security (RLS) policies read them. The application connects as a role that owns nothing and cannot bypass RLS.
+
+**Tech Stack:** PHP 8.3, Laravel 13, Sanctum 4, `pragmarx/google2fa` 9, PostgreSQL 18, Redis, PHPUnit, Pint, Docker Compose, pgBackRest, GitHub Actions.
+
+**Spec:** `docs/project-blueprint-ar.md`, sections 2, 3, 4, 5, 8, 11, 17, 18, 19, 20, 22 (phase 1) and 23.
+
+**Not in this plan:** screens, appointments, payments, branches' schedules, doctor licences (phase 2), family files, emergency access, sensitive-condition consent, files, a real SMS provider, production hosting.
+
+## Global Constraints
+
+- Fake data only. The repository is public: no secrets, no real names, no negotiated rates, no contracts.
+- API prefix `/api/v1`. JSON errors: `{"error":{"code":"snake_case","message":"<Arabic>"}}`. No stack traces, SQL or identifiers in messages.
+- All ids are UUIDv7 from `uuidv7()`. All times `timestamptz`, stored in UTC.
+- Rates are integers in basis points (`1..10000`). There is no default rate anywhere, including seeders and factories: tests pass one explicitly.
+- Database roles: `medova_owner` runs migrations; `medova_app` runs the application, owns nothing, has `NOBYPASSRLS`.
+- Every `SECURITY DEFINER` function sets `search_path = pg_catalog, app, pg_temp` and revokes `EXECUTE` from `PUBLIC`.
+- Every table holding patient or institution data has `ENABLE` and `FORCE ROW LEVEL SECURITY`. An access outside policy returns 404, not 403.
+- Logs never contain passwords, codes, tokens, names, phones, emails or medical content.
+- The payment provider's name never appears in user-facing text.
+- Tests run against real PostgreSQL as `medova_app`, never SQLite.
+- Commit trailers as configured for the session. No pull request unless the owner asks.
+
+## Review Focus
+
+1. **Phone typed the way people type it** (`091 234 5678`, `+218912345678`, `00218…`, Arabic digits `٠٩١…`): all are the same account. Pinned in Task 3.
+2. **Two people registering the same username or phone at the same instant:** one succeeds, the other gets a normal error, never a 500. Task 3.
+3. **SMS or email provider down:** the user gets a clear "try again" and is not charged an attempt; the account is not left half-created. Task 3.
+4. **A staff member removed while logged in, or working in two institutions:** the very next request loses access; institution A's session never shows institution B. Task 7.
+5. **Consent ending while the doctor has the file open:** the next read is refused and the message says consent ended, without revealing anything new. Task 9.
+
+## File Structure
+
+```
+backend/
+  app/Modules/
+    Shared/     Actor.php, Audit.php, ApiError.php, PhoneNumber.php, Http/BindActor.php
+    Accounts/   registration, verification, login, devices, recovery, two-factor
+    Platform/   platform roles, first administrator command
+    Organizations/  organizations, contracts, rates, staff memberships
+    Records/    consent requests, consents, RecordAccess, allergies
+  database/migrations/
+  routes/api.php
+  tests/Feature/<Module>/, tests/Unit/, tests/Support/Actors.php
+infra/
+  postgres/     Dockerfile, init/01-roles.sql, pgbackrest.conf
+  backup/       backup.sh, restore-drill.sh
+docs/runbooks/  local-setup.md, backup-restore.md, incident.md
+compose.yaml
+.github/workflows/ci.yml
+```
+
+Each module holds its own controllers, requests, models and services. Modules call each other through the classes named in the Interfaces blocks only.
+
+---
+
+### Task 1: Project skeleton and CI
+
+**Files:** Create `backend/` (Laravel 13), `compose.yaml`, `infra/postgres/Dockerfile`, `infra/postgres/init/01-roles.sql`, `.github/workflows/ci.yml`, `.gitignore`, `docs/runbooks/local-setup.md`, `app/Modules/Shared/ApiError.php`. Test: `tests/Feature/HealthTest.php`, `tests/Feature/DatabaseRoleTest.php`, `tests/Feature/ErrorFormatTest.php`.
+
+**Interfaces — Produces:** connections `pgsql` (as `medova_app`) and `pgsql_owner` (migrations only); schema `app`; `ApiError extends RuntimeException` with `__construct(string $code, string $message, int $status)`; `GET /api/v1/health` → `{"status":"ok"}`.
+
+- [ ] **Step 1: Write failing tests**
+
+```php
+public function test_health_is_ok() { $this->getJson('/api/v1/health')->assertOk()->assertExactJson(['status' => 'ok']); }
+
+public function test_application_role_cannot_bypass_security() {
+    $r = DB::selectOne('select rolsuper, rolbypassrls, rolcreaterole from pg_roles where rolname = current_user');
+    $this->assertSame([false, false, false], [$r->rolsuper, $r->rolbypassrls, $r->rolcreaterole]);
+    $this->assertSame('medova_app', DB::selectOne('select current_user as u')->u);
+}
+
+public function test_unexpected_error_is_generic() {
+    Route::get('/api/v1/_boom', fn () => throw new RuntimeException('secret detail'));
+    $this->getJson('/api/v1/_boom')->assertStatus(500)
+        ->assertJsonPath('error.code', 'server_error')->assertDontSee('secret detail');
+}
+```
+
+- [ ] **Step 2:** `cd backend && php artisan test` → the three tests FAIL.
+- [ ] **Step 3: Implement.** Compose services `db` (127.0.0.1:54329) and `redis` (127.0.0.1:63799), both with health checks and no public ports. Development passwords come from `.env`, with `.env.example` holding placeholders. `php artisan migrate` must use `pgsql_owner`; `ALTER DEFAULT PRIVILEGES` grants nothing to `medova_app`, so each migration grants exactly what its table needs.
+- [ ] **Step 4: CI.** Jobs on every push: `composer validate --strict`, `composer audit`, `vendor/bin/pint --test`, migrate from empty, `php artisan test`, and a secret scan over the full history. Actions pinned by commit SHA; workflow permission `contents: read`.
+- [ ] **Step 5:** `docker compose up -d --wait && php artisan migrate && php artisan test && vendor/bin/pint --test` → all pass. Commit, push, confirm the CI run is green.
+
+### Task 2: Database actor and append-only audit
+
+**Files:** Create `Shared/Actor.php`, `Shared/Audit.php`, `Shared/Http/BindActor.php`, migration `create_app_context_and_audit`. Test: `tests/Feature/Shared/ActorTest.php`, `AuditTest.php`.
+
+**Interfaces — Produces:**
+- `Actor::run(?string $userId, ?string $organizationId, Closure $work): mixed` — one transaction, `set_config('app.user_id', …, true)` and `app.organization_id` likewise. Nesting with a different actor throws `LogicException`.
+- SQL `app.current_user_id(): uuid`, `app.current_organization_id(): uuid`; null when unset or empty.
+- `Audit::allowed(string $action, ?string $patientId = null, ?string $subjectType = null, ?string $subjectId = null): void` — same transaction as the work.
+- `Audit::denied(string $action, ?string $patientId, string $reason): void` — queued on the request and written in a fresh transaction after rollback.
+- Middleware alias `actor`.
+- Table `audit_logs(id, occurred_at, actor_user_id, organization_id, action, patient_id, subject_type, subject_id, outcome, reason, ip inet, request_id uuid)`; `outcome in ('allowed','denied')`.
+
+- [ ] **Step 1: Write failing tests:** `test_settings_do_not_leak_to_next_request` (run as user A, then select the setting outside → null); `test_nested_other_actor_is_refused`; `test_denied_entry_survives_rollback`; `test_allowed_entry_disappears_with_failed_work`; `test_application_cannot_update_or_delete_audit` (both raise SQLSTATE `42501`); `test_owner_update_is_blocked_by_trigger`; `test_application_cannot_read_audit_directly`; `test_request_id_is_returned_in_header` (`X-Request-Id` equals the logged value).
+- [ ] **Step 2:** Run → FAIL.
+- [ ] **Step 3: Implement.** `medova_app` gets `INSERT` only on `audit_logs`. A `BEFORE UPDATE OR DELETE OR TRUNCATE` trigger raises for every role. `occurred_at` and `actor_user_id` are set by the database from context, not accepted from the caller.
+- [ ] **Step 4:** Run → PASS. Commit.
+
+### Task 3: Patient registration and verification
+
+**Files:** Create `Shared/PhoneNumber.php`, `Accounts/{RegistrationController,Registration,VerificationCodes,CodeSender,LogCodeSender}.php`, models `User`, `Patient`, migration `create_accounts`. Test: `tests/Unit/PhoneNumberTest.php`, `tests/Feature/Accounts/RegistrationTest.php`.
+
+**Interfaces — Produces:**
+- `PhoneNumber::normalize(string $input): string` → `+2189########`, else `ApiError('invalid_phone', …, 422)`.
+- `interface CodeSender { public function send(string $channel, string $to, string $code): void; }` throwing `CodeDeliveryFailed`.
+- `VerificationCodes::issue(string $purpose, string $channel, string $to, array $payload = []): string` (returns the challenge id) and `::consume(string $challengeId, string $purpose, string $code): array` (returns the payload).
+- `POST /auth/register` → 202 `{"challenge_id"}`; `POST /auth/register/verify` → 201 `{"token","patient":{"file_number"}}`.
+- Tables `users(id, username, phone, phone_verified_at, email, email_verified_at, password, kind)` with `kind in ('patient','staff')`; `patients(id, user_id null, file_number, first_name, father_name, family_name, birth_date, sex)`; `verification_codes`.
+
+**Rules:** first, father and family name each 2–50 letters; `sex in ('male','female')`; age ≥ 18 on the day; username `^[a-z][a-z0-9_]{3,29}$`, stored lower-case; email optional; password 10–128 characters and not equal to or containing the phone or username. Code: 6 digits, 10 minutes, 5 wrong tries, single use, stored as a keyed hash. At most 3 sends per hour per destination and 10 per IP. File number: `MDV-` + 9 random digits + 1 Luhn check digit.
+
+- [ ] **Step 1: Write failing tests**
+
+```php
+#[DataProvider('sameNumber')]
+public function test_formats_are_one_number(string $in) { $this->assertSame('+218912345678', PhoneNumber::normalize($in)); }
+public static function sameNumber(): array {
+    return [['0912345678'], ['091 234 5678'], ['91-2345678'], ['+218912345678'], ['00218912345678'], ['٠٩١٢٣٤٥٦٧٨']];
+}
+```
+Feature tests: `test_no_user_exists_before_verification`; `test_verified_channel_only_is_marked` (code by email leaves `phone_verified_at` null); `test_taken_phone_gives_same_202_as_new_phone` and its owner receives a notice instead of a code; `test_taken_username_is_422_username_taken`; `test_two_simultaneous_same_username_create_one_user` (second → 422, two connections); `test_sixth_wrong_code_kills_challenge`; `test_code_works_once`; `test_expired_code_is_refused`; `test_age_17_years_364_days_is_refused`; `test_failed_delivery_returns_503_and_does_not_count` (`error.code` = `delivery_failed`); `test_patient_sees_only_own_patient_row`.
+- [ ] **Step 2:** Run → FAIL.
+- [ ] **Step 3: Implement.** Pending registration data lives encrypted in the challenge payload, with the password already hashed. Unique indexes: `username`; `phone where phone_verified_at is not null`; `lower(email) where email_verified_at is not null`; map violations to `ApiError`. `users` has no RLS, but only the Accounts module queries it. `patients` RLS: select, insert and update where `user_id = app.current_user_id()`; verification runs the insert through `Actor::run($newUserId, null, …)`.
+- [ ] **Step 4:** Run → PASS. Commit.
+
+### Task 4: Login, devices and recovery
+
+**Files:** Create `Accounts/{SessionController,Login,KnownDevices,RecoveryController,Recovery,AccountNotices}.php`, migration `create_sessions_and_devices`. Test: `tests/Feature/Accounts/{LoginTest,RecoveryTest}.php`.
+
+**Interfaces — Consumes:** `VerificationCodes`, `PhoneNumber`, `CodeSender`. **Produces:**
+- `POST /auth/login {login, password, device_id}` → 200 `{"token"}` or 202 `{"challenge_id"}` for an unknown device; `POST /auth/login/verify`; `POST /auth/logout`; `GET /auth/sessions`; `DELETE /auth/sessions/{id}`.
+- `POST /auth/recover {login}` → always 202 `{"challenge_id"}`; `POST /auth/recover/complete {challenge_id, phone_code, email_code, password}`.
+- `POST /auth/password {current, new}`.
+- `AccountNotices::securityChanged(User $user, string $what): void` → every verified channel, including a replaced one.
+- `Login::issueToken(User $user, string $deviceId): string` — patient 30 days, staff 12 hours.
+
+- [ ] **Step 1: Write failing tests:** `test_login_with_phone_or_verified_email`; `test_username_is_not_a_login`; `test_unverified_email_cannot_log_in`; `test_wrong_password_and_unknown_account_answer_identically` (same status, body, and a password hash is computed in both); `test_unknown_device_needs_code_known_device_does_not`; `test_tenth_failure_in_15_minutes_is_429` per account and per IP, and a correct password then also waits; `test_recovery_needs_both_codes`; `test_recovery_without_verified_email_answers_202_and_sends_nothing_usable`; `test_password_change_ends_all_other_sessions_and_notifies`; `test_expired_token_is_401`; `test_user_cannot_revoke_another_users_session` (404).
+- [ ] **Step 2:** Run → FAIL.
+- [ ] **Step 3: Implement.** Audit `login_succeeded`, `login_failed`, `password_changed`, `session_revoked`. Rate-limit keys use a hash of the login, never the plain value.
+- [ ] **Step 4:** Run → PASS. Commit.
+
+### Task 5: Staff accounts, platform roles and two-factor
+
+**Files:** Create `Accounts/{TwoFactorController,TwoFactor,Invitations}.php`, `Accounts/Http/RequireTwoFactor.php`, `Platform/{PlatformRole,CreateAdministratorCommand,PlatformStaffController}.php`, migration `create_platform_roles_and_two_factor`. Test: `tests/Feature/Accounts/TwoFactorTest.php`, `tests/Feature/Platform/PlatformRoleTest.php`.
+
+**Interfaces — Consumes:** `Login`, `VerificationCodes`, `AccountNotices`. **Produces:**
+- `platform_roles(user_id, role)`; `role in ('administrator','support','finance')`; SQL `app.has_platform_role(role text): boolean`.
+- `Invitations::invite(string $phone, ?string $email): User` (`kind = staff`, no password; code valid 48 hours, single use); `POST /auth/invitation/accept {challenge_id, code, password}`.
+- `POST /auth/two-factor/setup` → `{"otpauth_url"}`; `/confirm {code}` → 10 recovery codes, shown once; `/verify {code}`.
+- Middleware alias `two-factor`: a staff token without it reaches only `/auth/*`; otherwise 403 `two_factor_required`.
+- `php artisan medova:create-administrator` prompts for phone, email and password; refuses if an administrator exists.
+
+- [ ] **Step 1: Write failing tests:** `test_staff_without_two_factor_reaches_nothing_else`; `test_same_totp_code_cannot_be_reused`; `test_recovery_code_works_once`; `test_two_factor_secret_is_encrypted_at_rest`; `test_command_never_accepts_password_as_argument`; `test_second_first_administrator_is_refused`; `test_support_cannot_add_platform_staff` (404); `test_last_administrator_cannot_be_removed`; `test_staff_reset_of_two_factor_needs_another_administrator` (audited, notifies the person).
+- [ ] **Step 2:** Run → FAIL.
+- [ ] **Step 3: Implement.** One person may be both patient and staff only with two accounts; an invitation to a patient's phone is refused with `phone_used_by_patient` shown to the inviting administrator only.
+- [ ] **Step 4:** Run → PASS. Commit.
+
+### Task 6: Institutions, contracts and rates
+
+**Files:** Create `Organizations/{Organization,Contract,CommissionRate,CreateOrganization,ReplaceContract,OrganizationController}.php`, migration `create_organizations_and_contracts`. Test: `tests/Feature/Organizations/OrganizationTest.php`.
+
+**Interfaces — Consumes:** `Invitations`, `app.has_platform_role`. **Produces:**
+- `organizations(id, name, type, city, status)`; `type in ('hospital','clinic','dental_clinic','laboratory','pharmacy')`; `status in ('active','suspended')`.
+- `institution_contracts(id, organization_id, reference, signed_on, starts_on, ends_on null)`; `commission_rates(contract_id, service_type, rate_bps)`; `service_type in ('consultation','laboratory','pharmacy','follow_up')`.
+- `CreateOrganization::handle(array $organization, array $contract, array $ratesBps, string $managerPhone): Organization`.
+- `ReplaceContract::handle(Organization $o, array $contract, array $ratesBps, CarbonImmutable $from): Contract` — ends the previous contract the day before; contracts never overlap.
+- `POST /admin/organizations`, `GET /admin/organizations`, `POST /admin/organizations/{id}/contracts`, `POST /admin/organizations/{id}/suspend`.
+
+- [ ] **Step 1: Write failing tests**
+
+```php
+public function test_organization_without_rate_is_refused() {
+    $this->asAdministrator()->postJson('/api/v1/admin/organizations', $this->valid(['rates' => []]))
+        ->assertStatus(422)->assertJsonPath('error.code', 'rate_required');
+    $this->assertSame(0, $this->owner()->table('organizations')->count());
+}
+public function test_database_itself_refuses_organization_without_contract() {
+    $this->expectException(QueryException::class);
+    $this->owner()->transaction(fn ($db) => $db->table('organizations')->insert($this->row()));
+}
+```
+Also: `test_no_public_route_creates_an_organization`; `test_support_and_finance_cannot_create` (404); `test_rate_bounds_are_1_to_10000`; `test_missing_rate_reports_which_service_and_no_default_is_used`; `test_new_contract_keeps_old_rate_readable`; `test_overlapping_contracts_are_refused_by_database`; `test_manager_receives_invitation_after_commit_only`.
+- [ ] **Step 2:** Run → FAIL.
+- [ ] **Step 3: Implement.** A `DEFERRABLE INITIALLY DEFERRED` constraint trigger requires at least one contract with at least one rate per organization at commit. An exclusion constraint on `daterange(starts_on, ends_on, '[]')` prevents overlap. `administrator` writes; `administrator` and `finance` read; members are added in Task 7. Audit `organization_created`, `contract_replaced`, `organization_suspended`.
+- [ ] **Step 4:** Run → PASS. Commit.
+
+### Task 7: Staff memberships and isolation
+
+**Files:** Create `Organizations/{StaffMembership,StaffController,Branch}.php`, `Shared/Http/RequireOrganizationRole.php`, migration `create_branches_and_memberships`, `tests/Support/Actors.php`. Test: `tests/Feature/Organizations/{StaffTest,IsolationTest}.php`.
+
+**Interfaces — Consumes:** `Invitations`, `Actor`, `two-factor`. **Produces:**
+- `branches(id, organization_id, name)`; `staff_memberships(id, organization_id, branch_id null, user_id, role, ended_at null)`; `role in ('manager','reception','doctor','laboratory','pharmacist')`.
+- SQL `app.has_organization_role(organization uuid, roles text[]): boolean` — active membership **and** active organization.
+- Header `X-Organization-Id`, checked by `actor` before `app.organization_id` is set; middleware `organization-role:<role>[,<role>]`.
+- `GET|POST /organization/staff`, `DELETE /organization/staff/{id}`, `GET /me/organizations`.
+- Test helpers `Actors::{administrator,support,finance,manager,reception,doctor,laboratory,pharmacist,patient}()`, each able to act through HTTP.
+
+- [ ] **Step 1: Write failing tests:** `test_manager_of_a_sees_nothing_of_b` (organizations, branches, contracts, staff: each through HTTP **and** a raw query inside `Actor::run`); `test_foreign_organization_header_is_404`; `test_removed_staff_loses_access_on_next_request` with the old token; `test_suspended_organization_blocks_all_its_staff`; `test_doctor_in_two_organizations_acts_in_one_at_a_time`; `test_membership_elsewhere_is_not_revealed` (A's manager inviting B's doctor gets the normal success, with no mention of B); `test_manager_cannot_grant_manager_or_change_self`; `test_manager_reads_own_rates_only`; `test_every_table_with_organization_id_forces_rls` (catalog query, so later tables are covered).
+- [ ] **Step 2:** Run → FAIL.
+- [ ] **Step 3: Implement.** Rows require `organization_id = app.current_organization_id()` and a role check. Only an administrator appoints managers.
+- [ ] **Step 4:** Run → PASS. Commit.
+
+### Task 8: Consent requests and consents
+
+**Files:** Create `Records/{ConsentRequest,Consent,ConsentService,DoctorConsentController,PatientConsentController}.php`, migration `create_consents`. Test: `tests/Feature/Records/ConsentTest.php`.
+
+**Interfaces — Consumes:** `organization-role:doctor`, `Audit`. **Produces:**
+- `consent_requests(id, patient_id, doctor_user_id, organization_id, expires_at, answered_at, answer)`; `consents(id, patient_id, doctor_user_id, organization_id, granted_at, expires_at, revoked_at)`.
+- `ConsentService::DURATION_HOURS = 24`, `REQUEST_MINUTES = 15`.
+- Doctor: `POST /organization/consent-requests {file_number}` → always 202 `{"request_id","expires_at"}`; `GET /organization/consent-requests/{id}` → `pending|approved|declined|expired`.
+- Patient: `GET /me/consent-requests`, `POST /me/consent-requests/{id}/approve|decline`, `GET /me/consents`, `DELETE /me/consents/{id}`.
+- SQL `app.has_active_consent(patient uuid): boolean` — current doctor, current organization, not revoked, `now() < expires_at`, membership still active.
+
+- [ ] **Step 1: Write failing tests:** `test_unknown_file_number_looks_like_a_real_one` (same status and body shape, later `expired`); `test_wrong_check_digit_is_422_before_any_lookup`; `test_consent_lasts_24_hours` (true at 23:59:59, false at 24:00:00); `test_consent_is_for_that_doctor_in_that_organization_only`; `test_request_cannot_be_approved_after_15_minutes`; `test_approving_twice_creates_one_consent`; `test_revocation_is_immediate`; `test_patient_cannot_answer_anothers_request` (404); `test_21st_request_in_an_hour_by_one_doctor_is_429`; `test_doctor_cannot_insert_a_consent_by_sql`.
+- [ ] **Step 2:** Run → FAIL.
+- [ ] **Step 3: Implement.** The doctor's request resolves the file number inside a `SECURITY DEFINER` function that returns nothing about the patient. For an unknown number, a request row with a null patient is stored so timing and polling match. Renewal is a new request. Audit every request, answer and revocation.
+- [ ] **Step 4:** Run → PASS. Commit.
+
+### Task 9: The record gate, first medical data and the patient's view of who looked
+
+**Files:** Create `Records/{RecordAccess,Allergy,AllergyController,AccessLogController}.php`, migration `create_allergies_and_access_log`. Test: `tests/Feature/Records/{RecordAccessTest,AccessLogTest}.php`.
+
+**Interfaces — Consumes:** `app.has_active_consent`, `Audit`. **Produces:**
+- `RecordAccess::open(string $patientId, string $action): Patient` — the only way any module reads or writes a patient's record; audits `allowed`, or throws `ApiError('record_closed', …, 404)` and audits `denied`. Reason codes: `no_consent`, `consent_expired`, `consent_revoked`, `not_staff_here`.
+- `allergies(id, patient_id, substance, reaction null, source, recorded_by, organization_id null, recorded_at, withdrawn_at null)`; `source in ('patient','doctor')`. Never deleted; a correction withdraws and adds.
+- `GET|POST /me/allergies`; `GET|POST /organization/patients/{id}/allergies`; `GET /me/access-log` (when, who, institution, action).
+
+- [ ] **Step 1: Write failing tests:** `test_patient_reads_own_record`; `test_doctor_without_consent_gets_404_and_a_denied_entry`; `test_doctor_with_consent_reads_and_an_allowed_entry_exists`; `test_consent_ending_between_two_reads_closes_the_second` (`record_closed`; Arabic message says the consent ended only if this doctor had one); `test_reception_manager_administrator_support_never_read_allergies`, also by raw SQL; `test_doctor_cannot_change_entry_written_by_patient`; `test_access_log_shows_doctor_and_institution_but_not_other_patients`; `test_if_audit_cannot_be_written_the_read_fails`.
+- [ ] **Step 2:** Run → FAIL.
+- [ ] **Step 3: Implement.** RLS on `allergies` repeats the rule independently of PHP. The access log is served by `app.my_access_log(before timestamptz, page_size int)`, bound to the current user's patient.
+- [ ] **Step 4:** Run → PASS. Commit.
+
+### Task 10: Audit copy and unusual-access alerts
+
+**Files:** Create `Shared/Console/{ExportAuditCommand,FlagUnusualAccessCommand}.php`, migration `create_audit_export_and_alerts`. Test: `tests/Feature/Shared/AuditMonitoringTest.php`.
+
+**Interfaces — Produces:** `php artisan audit:export` every 15 minutes, `php artisan audit:flag` every 5 minutes; disk `audit-archive`; `security_alerts(id, kind, actor_user_id, organization_id, window_start, count, seen_by, seen_at)`; `GET /admin/security-alerts`, `POST /admin/security-alerts/{id}/seen`; config `medova.audit.patients_per_hour = 30`.
+
+- [ ] **Step 1: Write failing tests:** `test_31_distinct_patients_in_an_hour_raise_one_alert` and 30 raise none; `test_31_reads_of_one_patient_raise_none`; `test_10_denied_reads_in_an_hour_raise_an_alert`; `test_export_resumes_without_gap_or_duplicate_after_a_failed_run`; `test_exported_file_is_encrypted_and_has_a_checksum`; `test_alert_contains_no_patient_identity`; `test_support_cannot_see_alerts`.
+- [ ] **Step 2:** Run → FAIL.
+- [ ] **Step 3: Implement.** Export commits its position only after the archive write is confirmed, and leaves rows younger than one minute for the next run so late commits are not skipped. The archive key is separate from `APP_KEY`.
+- [ ] **Step 4:** Run → PASS. Commit.
+
+### Task 11: Backup, restore drill and health
+
+**Files:** Create `infra/postgres/pgbackrest.conf`, `infra/backup/{backup.sh,restore-drill.sh}`, `Shared/Http/ReadinessController.php`, `docs/runbooks/backup-restore.md`. Test: `tests/Feature/ReadinessTest.php`; the drill script is its own test.
+
+**Interfaces — Produces:** encrypted full backup daily and WAL archiving with `archive_timeout = 300`; `GET /api/v1/ready`, reachable from localhost only, reporting `database`, `redis`, `queue_age_seconds`, `last_backup_age_seconds`, `last_audit_export_age_seconds`, each `ok|failed`; HTTP 503 if any failed.
+
+- [ ] **Step 1:** Confirm on pgBackRest's own site that the chosen version is maintained and supports PostgreSQL 18, and record the source in the runbook. If not, stop and report; do not switch tools silently.
+- [ ] **Step 2: Write failing tests:** each dependency down → 503 naming only that check; backup older than 26 hours → `failed`; request from another address → 404.
+- [ ] **Step 3: Write `restore-drill.sh`:** back up, insert a marker row, force a WAL switch, destroy a **separate** drill container's data, restore into it, then check the marker, row counts of every table, `FORCE RLS` on every protected table, and that `medova_app` still cannot update `audit_logs`. Print elapsed time; exit non-zero on any mismatch. It must refuse to run against a container not labelled `medova.drill=true`.
+- [ ] **Step 4:** Implement until the tests and the drill pass. Put the measured restore time in the runbook with the data size, stating that it is a small development database.
+- [ ] **Step 5:** Commit. The off-server copy and the immutable copy need real hosting: list both in the runbook as **not done**.
+
+### Task 12: Permission matrix, incident page and final check
+
+**Files:** Create `tests/Feature/PermissionMatrixTest.php`, `docs/runbooks/incident.md`, `docs/foundation-status-ar.md`; modify `README.md`.
+
+**Interfaces — Consumes:** everything above.
+
+- [ ] **Step 1: Write the matrix test.** Data provider: every registered `/api/v1` route × {guest, patient, other patient, doctor with consent, doctor without, doctor of another institution, reception, manager, laboratory, pharmacist, administrator, support, finance, staff before two-factor} → expected status. A route missing from the table fails the test, so later phases must extend it.
+- [ ] **Step 2:** Run; fix any gap in the owning module, not in the test's expectation. A changed expectation needs the spec line that justifies it.
+- [ ] **Step 3:** Add `test_every_definer_function_pins_search_path_and_is_not_public` and `test_every_table_with_patient_id_forces_rls` as catalog queries.
+- [ ] **Step 4: Write `incident.md`** in Arabic, one page: who decides, how to stop the service, how to end all sessions, how to preserve the audit copy, who informs patients and authorities. Names and legal deadlines stay marked as needing the owner and the lawyer.
+- [ ] **Step 5: Write `foundation-status-ar.md`:** what works, what was tested, what is not done (real SMS, hosting, off-server backup, in-person recovery, legal opinion).
+- [ ] **Step 6:** From an empty clone: `docker compose up -d --wait`, migrate, full tests, Pint, drill, CI green. Then a whole-branch review before anything reaches `main`, which needs the owner's approval.
