@@ -33,6 +33,7 @@ return [
 
         'sync' => [
             'driver' => 'sync',
+            'after_commit' => true, // As on Redis, so that tests behave like production.
         ],
 
         'database' => [
@@ -70,7 +71,7 @@ return [
             'queue' => env('REDIS_QUEUE', 'default'),
             'retry_after' => (int) env('REDIS_QUEUE_RETRY_AFTER', 90),
             'block_for' => null,
-            'after_commit' => false,
+            'after_commit' => true, // A job must never act on work that is not saved, or was rolled back.
         ],
 
         'deferred' => [

@@ -1,12 +1,15 @@
 <?php
 
 use App\Modules\Shared\ApiError;
+use App\Modules\Shared\Http\AssignRequestId;
+use App\Modules\Shared\Http\BindActor;
 use App\Modules\Shared\Http\ErrorResponse;
 use App\Modules\Shared\Http\RejectMalformedInput;
 use App\Modules\Shared\PrivateErrorLog;
 use Illuminate\Foundation\Application;
 use Illuminate\Foundation\Configuration\Exceptions;
 use Illuminate\Foundation\Configuration\Middleware;
+use Illuminate\Routing\Middleware\SubstituteBindings;
 
 // Stack traces must never contain call arguments, whatever php.ini says.
 ini_set('zend.exception_ignore_args', '1');
@@ -18,7 +21,12 @@ return Application::configure(basePath: dirname(__DIR__))
         apiPrefix: 'api/v1',
     )
     ->withMiddleware(function (Middleware $middleware): void {
-        $middleware->prepend(RejectMalformedInput::class);
+        // First the id, so that a refused request has one too.
+        $middleware->prepend([AssignRequestId::class, RejectMalformedInput::class]);
+
+        // After login, and before route bindings, which already read the database.
+        $middleware->alias(['actor' => BindActor::class]);
+        $middleware->prependToPriorityList(before: SubstituteBindings::class, prepend: BindActor::class);
 
         // There is no login page to redirect to: a guest gets the 401 error.
         $middleware->redirectGuestsTo(fn () => null);
