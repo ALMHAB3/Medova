@@ -1,0 +1,38 @@
+name: medova-foundation
+
+services:
+  db:
+    build: ./infra/postgres
+    environment:
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run infra/dev-env.sh first}
+      MEDOVA_OWNER_PASSWORD: ${MEDOVA_OWNER_PASSWORD:?run infra/dev-env.sh first}
+      MEDOVA_APP_PASSWORD: ${MEDOVA_APP_PASSWORD:?run infra/dev-env.sh first}
+    ports:
+      - "127.0.0.1:54329:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      # TCP, because the temporary server that runs the init scripts listens on the socket only.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "medova_app", "-d", "medova"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  redis:
+    image: redis:8
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:?run infra/dev-env.sh first}"]
+    environment:
+      REDISCLI_AUTH: ${REDIS_PASSWORD}
+    ports:
+      - "127.0.0.1:63799:6379"
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli ping | grep -q PONG"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+volumes:
+  pgdata:
+  redisdata:

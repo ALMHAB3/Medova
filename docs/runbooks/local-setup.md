@@ -1,0 +1,54 @@
+# Local setup
+
+You need Docker with Compose, PHP 8.3 with `pdo_pgsql`, `redis` and `sodium`, and Composer 2.
+
+## First time
+
+From the repository root:
+
+```sh
+infra/dev-env.sh                # writes .env and backend/.env with random passwords
+docker compose up -d --wait     # PostgreSQL on 127.0.0.1:54329, Redis on 127.0.0.1:63799
+cd backend
+composer install
+php artisan migrate
+php artisan serve               # http://127.0.0.1:8000/api/v1/health
+```
+
+Both `.env` files are ignored by Git. Never commit them, and use fake data only: the repository is public.
+
+## Checks
+
+From `backend/`, the same checks CI runs:
+
+```sh
+composer validate --strict
+composer audit
+vendor/bin/pint --test
+php artisan test
+```
+
+## Databases and roles
+
+| Name | Use |
+|---|---|
+| `medova` | development database |
+| `medova_test` | tests only; wiped on each run |
+| `medova_owner` | owns both databases, runs migrations (connection `pgsql_owner`) |
+| `medova_app` | runs the application (connection `pgsql`); owns nothing, cannot bypass row-level security |
+
+`php artisan migrate` and the other migration commands use `pgsql_owner` by themselves. `medova_app` gets no access by default, so each migration must grant exactly what its table or function needs.
+
+In production, give the running application only `DB_USERNAME` and `DB_PASSWORD`. Set `DB_OWNER_USERNAME` and `DB_OWNER_PASSWORD` only for the migration step. A missing value makes the connection fail; it never falls back to the other role.
+
+## Start again from empty
+
+This deletes the local databases. The roles and passwords are created only when the volume is empty, so do this after changing `.env` or `infra/postgres/`.
+
+```sh
+docker compose down --volumes
+docker compose up -d --wait --build
+cd backend && php artisan migrate
+```
+
+If tests stop with "Tests must use medova_test", run `php artisan config:clear`.
