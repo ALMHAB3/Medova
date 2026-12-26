@@ -45,7 +45,7 @@
 ## Global Constraints
 
 - Fake data only. The repository is public: no secrets, no real names, no negotiated rates, no contracts.
-- API prefix `/api/v1`. JSON errors: `{"error":{"code":"snake_case","message":"<Arabic>"}}`. No stack traces, SQL or identifiers in messages.
+- API prefix `/api/v1`. JSON errors: `{"error":{"code":"snake_case","message":"<Arabic>"}}`. Validation errors (422 `validation_failed`) also carry `error.fields`, a map from field name to a list of Arabic messages; no other error has it. No stack traces, SQL or identifiers in messages.
 - All ids are UUIDv7 from `uuidv7()`. All times `timestamptz`, stored in UTC.
 - Rates are integers in basis points (`1..10000`). There is no default rate anywhere, including seeders and factories: tests pass one explicitly.
 - Database roles: `medova_owner` runs migrations; `medova_app` runs the application, owns nothing, has `NOBYPASSRLS`.
@@ -129,6 +129,11 @@ public function test_unexpected_error_is_generic() {
 - `Audit::denied(string $action, ?string $patientId, string $reason): void` — queued on the request and written in a fresh transaction after rollback.
 - Middleware alias `actor`.
 - Table `audit_logs(id, occurred_at, actor_user_id, organization_id, action, patient_id, subject_type, subject_id, outcome, reason, ip inet, request_id uuid)`; `outcome in ('allowed','denied')`.
+
+**Rules for this and later migrations and jobs:**
+- Create functions with `create or replace function`: `migrate:fresh` drops tables but not functions, so a plain `create function` fails on its second run.
+- PostgreSQL's default `EXECUTE` for `PUBLIC` is revoked, so `medova_app` needs an explicit `grant execute on function … to medova_app` for every function it calls, including those used in its policies.
+- A queued job dispatched inside `Actor::run` must run only after commit (`after_commit` on the Redis queue connection), and never if the transaction rolls back. Add a test for both.
 
 - [ ] **Step 1: Write failing tests:** `test_settings_do_not_leak_to_next_request` (run as user A, then select the setting outside → null); `test_nested_other_actor_is_refused`; `test_denied_entry_survives_rollback`; `test_allowed_entry_disappears_with_failed_work`; `test_application_cannot_update_or_delete_audit` (both raise SQLSTATE `42501`); `test_owner_update_is_blocked_by_trigger`; `test_application_cannot_read_audit_directly`; `test_request_id_is_returned_in_header` (`X-Request-Id` equals the logged value).
 - [ ] **Step 2:** Run → FAIL.

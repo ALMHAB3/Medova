@@ -32,13 +32,13 @@ return [
 
     'connections' => [
 
-        // The application: medova_app owns nothing and cannot bypass row-level security.
+        // The application. Its role is fixed: medova_app owns nothing and cannot bypass row-level security.
         'pgsql' => [
             'driver' => 'pgsql',
             'host' => env('DB_HOST', '127.0.0.1'),
             'port' => env('DB_PORT', '5432'),
             'database' => env('DB_DATABASE', 'medova'),
-            'username' => env('DB_USERNAME'),
+            'username' => 'medova_app',
             'password' => env('DB_PASSWORD'),
             'charset' => 'utf8',
             'prefix' => '',

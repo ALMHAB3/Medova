@@ -8,6 +8,10 @@
 CREATE ROLE medova_owner LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB PASSWORD :'owner_password';
 CREATE ROLE medova_app LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEROLE NOCREATEDB PASSWORD :'app_password';
 
+-- PostgreSQL lets everyone connect to these two. No application role needs them.
+REVOKE ALL ON DATABASE postgres FROM PUBLIC;
+REVOKE ALL ON DATABASE template1 FROM PUBLIC;
+
 CREATE DATABASE medova OWNER medova_owner;
 CREATE DATABASE medova_test OWNER medova_owner;
 

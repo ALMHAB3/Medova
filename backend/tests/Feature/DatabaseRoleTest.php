@@ -72,4 +72,39 @@ class DatabaseRoleTest extends TestCase
             $owner->rollBack();
         }
     }
+
+    public function test_application_role_cannot_create_large_objects(): void
+    {
+        foreach (['lo_create(0)', 'lo_creat(-1)', "lo_from_bytea(0, 'x')", "lo_import('/etc/hostname')"] as $call) {
+            try {
+                DB::transaction(fn () => DB::select("select $call"));
+                $this->fail("medova_app ran $call.");
+            } catch (QueryException $e) {
+                $this->assertSame('42501', $e->getCode(), $call);
+            }
+        }
+    }
+
+    public function test_application_role_can_connect_to_its_own_databases_only(): void
+    {
+        $names = DB::select("select datname from pg_database where datallowconn and has_database_privilege(current_user, oid, 'CONNECT') order by datname");
+
+        $this->assertSame(['medova', 'medova_test'], array_column($names, 'datname'));
+    }
+
+    public function test_no_environment_variable_can_change_the_application_role(): void
+    {
+        $previous = $_SERVER['DB_USERNAME'] ?? null;
+        $_SERVER['DB_USERNAME'] = 'medova_owner';
+
+        try {
+            $this->assertSame('medova_app', (require config_path('database.php'))['connections']['pgsql']['username']);
+        } finally {
+            if ($previous === null) {
+                unset($_SERVER['DB_USERNAME']);
+            } else {
+                $_SERVER['DB_USERNAME'] = $previous;
+            }
+        }
+    }
 }

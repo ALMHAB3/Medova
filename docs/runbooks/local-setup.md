@@ -37,9 +37,9 @@ php artisan test
 | `medova_owner` | owns both databases, runs migrations (connection `pgsql_owner`) |
 | `medova_app` | runs the application (connection `pgsql`); owns nothing, cannot bypass row-level security |
 
-`php artisan migrate` and the other migration commands use `pgsql_owner` by themselves. `medova_app` gets no access by default, so each migration must grant exactly what its table or function needs.
+`php artisan migrate` and the other migration commands use `pgsql_owner` by themselves. `medova_app` gets no access by default, so each migration must grant exactly what its table or function needs. Seeders always run as `medova_app`.
 
-In production, give the running application only `DB_USERNAME` and `DB_PASSWORD`. Set `DB_OWNER_USERNAME` and `DB_OWNER_PASSWORD` only for the migration step. A missing value makes the connection fail; it never falls back to the other role.
+In production, give the running application only `DB_PASSWORD`; its role, `medova_app`, is fixed in the code. Set `DB_OWNER_USERNAME` and `DB_OWNER_PASSWORD` only for the migration step. A missing value makes the connection fail; it never falls back to the other role.
 
 ## Start again from empty
 

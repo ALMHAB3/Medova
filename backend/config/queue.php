@@ -107,23 +107,8 @@ return [
         'table' => 'job_batches',
     ],
 
-    /*
-    |--------------------------------------------------------------------------
-    | Failed Queue Jobs
-    |--------------------------------------------------------------------------
-    |
-    | These options configure the behavior of failed queue job logging so you
-    | can control how and where failed jobs are stored. Laravel ships with
-    | support for storing failed jobs in a simple file or in a database.
-    |
-    | Supported drivers: "database-uuids", "dynamodb", "file", "null"
-    |
-    */
-
-    'failed' => [
-        'driver' => env('QUEUE_FAILED_DRIVER', 'file'),
-        'database' => 'pgsql',
-        'table' => 'failed_jobs',
-    ],
+    // A stored failed job holds its payload and the exception text, which can be private.
+    // The failure itself is still logged, without values.
+    'failed' => ['driver' => 'null'],
 
 ];
