@@ -11,7 +11,7 @@
 | 1 | هيكل المشروع والفحص الآلي | كل رفع إلى GitHub يُفحص وحده |
 | 2 | هوية قاعدة البيانات وسجل الاطلاع | قاعدة البيانات تعرف من يسأل، والسجل لا يُعدّل |
 | 3 | تسجيل المريض | حساب برمز تحقق ورقم ملف |
-| 4 | الدخول والاستعادة | دخول بالهاتف أو البريد، ورمز لكل جهاز جديد |
+| 4 | الدخول والاستعادة | دخول بالهاتف أو البريد، وتنبيه عند جهاز جديد |
 | 5 | الطاقم والخطوتان | لا يعمل أي موظف دون تحقق بخطوتين |
 | 6 | المؤسسات والعقود | لا تُضاف مؤسسة دون عقد ونسبة |
 | 7 | الموظفون والعزل | كل مؤسسة ترى بياناتها فقط |
@@ -21,12 +21,12 @@
 | 11 | النسخ الاحتياطي والاستعادة | استعادة مجرّبة فعلًا |
 | 12 | مصفوفة الصلاحيات ودليل الحوادث | كل دور مُختبر ضد كل سجل |
 
-**اعتمادك للخطة يعني موافقتك على هذه المقترحات:**
+**القيم التي حددها صاحب المشروع (1 إلى 4) والمقترحات الباقية (5 و6):**
 
-1. الحد الأدنى لإنشاء المريض حسابه بنفسه 18 سنة، إلى أن يؤكد المحامي. الأصغر يأتي مع ملفات العائلة.
-2. رمز تحقق عند الدخول من جهاز جديد.
-3. استعادة الحساب تحتاج إلى الهاتف **والبريد** معًا. من ليس لديه بريد يستعيده حضوريًا في مؤسسة، وتُبنى هذه الخدمة مع الاستقبال في المرحلة 3.
-4. تبقى جلسة المريض 30 يومًا، وجلسة الموظف 12 ساعة.
+1. الحد الأدنى لإنشاء المريض حسابه بنفسه 16 سنة، ويراجعه المحامي قبل الإطلاق. الأصغر يأتي مع ملفات العائلة.
+2. تنبيه فقط عند الدخول من جهاز جديد، دون رمز.
+3. عند نسيان كلمة المرور يُدخل المستخدم بريده **أو** رقم هاتفه، فيصله رمز عليه ويغيّر كلمة المرور. بعد التغيير تنتهي كل الجلسات القديمة ويصل تنبيه إلى الهاتف والبريد المؤكدين.
+4. تبقى جلسة المريض 90 يومًا، وجلسة الموظف 12 ساعة.
 5. يطلب الطبيب فتح الملف برقم ملف المريض، وينتهي الطلب بعد 15 دقيقة إن لم يوافق.
 6. تنبيه الإدارة إذا فتح شخص واحد ملفات أكثر من 30 مريضًا في ساعة.
 
@@ -146,7 +146,7 @@ public function test_unexpected_error_is_generic() {
 - `POST /auth/register` → 202 `{"challenge_id"}`; `POST /auth/register/verify` → 201 `{"token","patient":{"file_number"}}`.
 - Tables `users(id, username, phone, phone_verified_at, email, email_verified_at, password, kind)` with `kind in ('patient','staff')`; `patients(id, user_id null, file_number, first_name, father_name, family_name, birth_date, sex)`; `verification_codes`.
 
-**Rules:** first, father and family name each 2–50 letters; `sex in ('male','female')`; age ≥ 18 on the day; username `^[a-z][a-z0-9_]{3,29}$`, stored lower-case; email optional; password 10–128 characters and not equal to or containing the phone or username. Code: 6 digits, 10 minutes, 5 wrong tries, single use, stored as a keyed hash. At most 3 sends per hour per destination and 10 per IP. File number: `MDV-` + 9 random digits + 1 Luhn check digit.
+**Rules:** first, father and family name each 2–50 letters; `sex in ('male','female')`; age ≥ 16 on the day (`config medova.accounts.minimum_age = 16`); username `^[a-z][a-z0-9_]{3,29}$`, stored lower-case; email optional; password 10–128 characters and not equal to or containing the phone or username. Code: 6 digits, 10 minutes, 5 wrong tries, single use, stored as a keyed hash. At most 3 sends per hour per destination and 10 per IP. File number: `MDV-` + 9 random digits + 1 Luhn check digit.
 
 - [ ] **Step 1: Write failing tests**
 
@@ -157,7 +157,7 @@ public static function sameNumber(): array {
     return [['0912345678'], ['091 234 5678'], ['91-2345678'], ['+218912345678'], ['00218912345678'], ['٠٩١٢٣٤٥٦٧٨']];
 }
 ```
-Feature tests: `test_no_user_exists_before_verification`; `test_verified_channel_only_is_marked` (code by email leaves `phone_verified_at` null); `test_taken_phone_gives_same_202_as_new_phone` and its owner receives a notice instead of a code; `test_taken_username_is_422_username_taken`; `test_two_simultaneous_same_username_create_one_user` (second → 422, two connections); `test_sixth_wrong_code_kills_challenge`; `test_code_works_once`; `test_expired_code_is_refused`; `test_age_17_years_364_days_is_refused`; `test_failed_delivery_returns_503_and_does_not_count` (`error.code` = `delivery_failed`); `test_patient_sees_only_own_patient_row`.
+Feature tests: `test_no_user_exists_before_verification`; `test_verified_channel_only_is_marked` (code by email leaves `phone_verified_at` null); `test_taken_phone_gives_same_202_as_new_phone` and its owner receives a notice instead of a code; `test_taken_username_is_422_username_taken`; `test_two_simultaneous_same_username_create_one_user` (second → 422, two connections); `test_sixth_wrong_code_kills_challenge`; `test_code_works_once`; `test_expired_code_is_refused`; `test_day_before_16th_birthday_is_refused_and_birthday_is_accepted`; `test_failed_delivery_returns_503_and_does_not_count` (`error.code` = `delivery_failed`); `test_patient_sees_only_own_patient_row`.
 - [ ] **Step 2:** Run → FAIL.
 - [ ] **Step 3: Implement.** Pending registration data lives encrypted in the challenge payload, with the password already hashed. Unique indexes: `username`; `phone where phone_verified_at is not null`; `lower(email) where email_verified_at is not null`; map violations to `ApiError`. `users` has no RLS, but only the Accounts module queries it. `patients` RLS: select, insert and update where `user_id = app.current_user_id()`; verification runs the insert through `Actor::run($newUserId, null, …)`.
 - [ ] **Step 4:** Run → PASS. Commit.
@@ -167,13 +167,13 @@ Feature tests: `test_no_user_exists_before_verification`; `test_verified_channel
 **Files:** Create `Accounts/{SessionController,Login,KnownDevices,RecoveryController,Recovery,AccountNotices}.php`, migration `create_sessions_and_devices`. Test: `tests/Feature/Accounts/{LoginTest,RecoveryTest}.php`.
 
 **Interfaces — Consumes:** `VerificationCodes`, `PhoneNumber`, `CodeSender`. **Produces:**
-- `POST /auth/login {login, password, device_id}` → 200 `{"token"}` or 202 `{"challenge_id"}` for an unknown device; `POST /auth/login/verify`; `POST /auth/logout`; `GET /auth/sessions`; `DELETE /auth/sessions/{id}`.
-- `POST /auth/recover {login}` → always 202 `{"challenge_id"}`; `POST /auth/recover/complete {challenge_id, phone_code, email_code, password}`.
+- `POST /auth/login {login, password, device_id}` → 200 `{"token"}`, plus a `new_device` notice when the device is unknown; `POST /auth/logout`; `GET /auth/sessions`; `DELETE /auth/sessions/{id}`.
+- `POST /auth/recover {login}` → always 202 `{"challenge_id"}`; `POST /auth/recover/complete {challenge_id, code, password}`. The code goes only to the verified phone or email that was typed.
 - `POST /auth/password {current, new}`.
 - `AccountNotices::securityChanged(User $user, string $what): void` → every verified channel, including a replaced one.
-- `Login::issueToken(User $user, string $deviceId): string` — patient 30 days, staff 12 hours.
+- `Login::issueToken(User $user, string $deviceId): string` — patient 90 days, staff 12 hours.
 
-- [ ] **Step 1: Write failing tests:** `test_login_with_phone_or_verified_email`; `test_username_is_not_a_login`; `test_unverified_email_cannot_log_in`; `test_wrong_password_and_unknown_account_answer_identically` (same status, body, and a password hash is computed in both); `test_unknown_device_needs_code_known_device_does_not`; `test_tenth_failure_in_15_minutes_is_429` per account and per IP, and a correct password then also waits; `test_recovery_needs_both_codes`; `test_recovery_without_verified_email_answers_202_and_sends_nothing_usable`; `test_password_change_ends_all_other_sessions_and_notifies`; `test_expired_token_is_401`; `test_user_cannot_revoke_another_users_session` (404).
+- [ ] **Step 1: Write failing tests:** `test_login_with_phone_or_verified_email`; `test_username_is_not_a_login`; `test_unverified_email_cannot_log_in`; `test_wrong_password_and_unknown_account_answer_identically` (same status, body, and a password hash is computed in both); `test_unknown_device_logs_in_and_sends_one_notice_known_device_sends_none`; `test_tenth_failure_in_15_minutes_is_429` per account and per IP, and a correct password then also waits; `test_recovery_code_goes_only_to_the_typed_channel`; `test_recovery_by_unverified_email_or_unknown_login_answers_202_and_sends_nothing`; `test_recovery_ends_all_sessions_and_notifies_every_verified_channel`; `test_staff_still_need_two_factor_after_recovery`; `test_password_change_ends_all_other_sessions_and_notifies`; `test_expired_token_is_401`; `test_user_cannot_revoke_another_users_session` (404).
 - [ ] **Step 2:** Run → FAIL.
 - [ ] **Step 3: Implement.** Audit `login_succeeded`, `login_failed`, `password_changed`, `session_revoked`. Rate-limit keys use a hash of the login, never the plain value.
 - [ ] **Step 4:** Run → PASS. Commit.
@@ -302,5 +302,5 @@ Also: `test_no_public_route_creates_an_organization`; `test_support_and_finance_
 - [ ] **Step 2:** Run; fix any gap in the owning module, not in the test's expectation. A changed expectation needs the spec line that justifies it.
 - [ ] **Step 3:** Add `test_every_definer_function_pins_search_path_and_is_not_public` and `test_every_table_with_patient_id_forces_rls` as catalog queries.
 - [ ] **Step 4: Write `incident.md`** in Arabic, one page: who decides, how to stop the service, how to end all sessions, how to preserve the audit copy, who informs patients and authorities. Names and legal deadlines stay marked as needing the owner and the lawyer.
-- [ ] **Step 5: Write `foundation-status-ar.md`:** what works, what was tested, what is not done (real SMS, hosting, off-server backup, in-person recovery, legal opinion).
+- [ ] **Step 5: Write `foundation-status-ar.md`:** what works, what was tested, what is not done (real SMS, hosting, off-server backup, legal opinion on the age of 16, the reassigned-phone risk in recovery).
 - [ ] **Step 6:** From an empty clone: `docker compose up -d --wait`, migrate, full tests, Pint, drill, CI green. Then a whole-branch review before anything reaches `main`, which needs the owner's approval.
