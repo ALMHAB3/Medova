@@ -2,10 +2,15 @@
 
 namespace Tests\Feature\Organizations;
 
+use App\Modules\Accounts\Invitations;
+use App\Modules\Accounts\User;
 use App\Modules\Organizations\CommissionRate;
 use App\Modules\Organizations\Contract;
+use App\Modules\Organizations\Manager;
+use App\Modules\Organizations\Organization;
 use App\Modules\Shared\Actor;
 use Carbon\CarbonImmutable;
+use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Redis;
 use Illuminate\Support\Facades\Route;
 use Illuminate\Support\Str;
@@ -36,7 +41,7 @@ class OrganizationTest extends TestCase
             'id' => $id, 'name' => 'مستشفى الاختبار', 'type' => 'hospital', 'city' => 'مدينة المثال', 'status' => 'active', 'suspension_reason' => null,
             'manager' => ['phone' => '+21892*****11', 'accepted' => false],
             'contracts' => [[
-                'id' => $added->json('contracts.0.id'), 'reference' => 'T-1', 'signed_on' => '2026-01-10', 'starts_on' => '2026-02-01', 'ends_on' => null,
+                'id' => $added->json('contracts.0.id'), 'reference' => 'T-1', 'signed_on' => '2026-01-10', 'starts_on' => '2026-02-01', 'ends_on' => null, 'voided' => false,
                 'rates' => ['consultation' => 321, 'laboratory' => 4567],
             ]],
         ];
@@ -225,6 +230,11 @@ class OrganizationTest extends TestCase
             'not a date' => [['contract' => ['signed_on' => '2026-02-30']], 'contract.signed_on'],
             'no start' => [['contract' => ['starts_on' => null]], 'contract.starts_on'],
             'time in a date' => [['contract' => ['starts_on' => '2026-06-01 10:00']], 'contract.starts_on'],
+            'starts more than a year ahead' => [['contract' => ['starts_on' => '2027-06-16']], 'contract.starts_on'],
+            'signed in the last century' => [['contract' => ['signed_on' => '1999-12-31']], 'contract.signed_on'],
+            'started in the last century' => [['contract' => ['starts_on' => '1999-12-31']], 'contract.starts_on'],
+            'ends in the next century' => [['contract' => ['ends_on' => '2100-01-01']], 'contract.ends_on'],
+            'ended yesterday' => [['contract' => ['ends_on' => '2026-06-14']], 'contract.ends_on'],
             'ends before it starts' => [['contract' => ['ends_on' => '2026-01-31']], 'contract.ends_on'],
             'confirmation that is a text' => [['confirm_duplicate' => 'true'], 'confirm_duplicate'],
         ];
@@ -249,6 +259,39 @@ class OrganizationTest extends TestCase
         $this->assertSame(321, $this->rate($id, 'consultation', now()));
         $this->assertNull($this->rate($id, 'consultation', now()->subSecond()));
         $this->assertNull($this->rate($id, 'consultation', now()->addDay()));
+    }
+
+    public function test_the_outermost_dates_are_accepted(): void
+    {
+        $this->travelTo('2026-06-15 12:00:00');
+        [, $token] = $this->administrator();
+
+        $this->addOrganization($token, ['contract' => $this->contract(['signed_on' => '2000-01-01', 'starts_on' => '2000-01-01', 'ends_on' => '2099-12-31'])])->assertStatus(201);
+        $this->addOrganization($token, ['name' => 'عيادة أخرى', 'contract' => $this->contract(['starts_on' => '2027-06-15'])])->assertStatus(201);
+    }
+
+    /** What people type differently is one name for the comparison, and is saved as it was typed. */
+    #[TestWith(['عيادة الأمل', 'عياده الامل'])]
+    #[TestWith(['مستشفى إيمان', 'مستشفي ايمان'])]
+    #[TestWith(['مركز آمن', 'مركز امن'])]
+    #[TestWith(['عيادة الياسمين الكبرى', 'عیادة الیاسمین الکبری'])]
+    #[TestWith(['عيادة المُثنّى', 'عيادة المثنى'])]
+    #[TestWith(['عيادة ٢', 'عيادة 2'])]
+    public function test_spellings_of_one_name_are_a_duplicate(string $first, string $second): void
+    {
+        [, $token] = $this->administrator();
+        $this->addOrganization($token, ['name' => $first, 'city' => 'مدينة المثال'])->assertStatus(201)->assertJsonPath('name', $first);
+
+        $this->addOrganization($token, ['name' => $second, 'city' => 'مدينه المثال'])->assertStatus(422)->assertJsonPath('error.code', 'organization_exists');
+        $this->addOrganization($token, ['name' => $second, 'confirm_duplicate' => true])->assertStatus(201)->assertJsonPath('name', $second);
+    }
+
+    /** Presentation forms, a joiner and a variation selector, none of which can be seen. */
+    public function test_letters_that_only_look_different_are_saved_as_the_ordinary_ones(): void
+    {
+        [, $token] = $this->administrator();
+
+        $this->addOrganization($token, ['name' => "\u{FEE3}\u{FEAE}\u{034F}\u{FEDB}\u{FE0F}\u{FEB0} Test"])->assertStatus(201)->assertJsonPath('name', 'مركز Test');
     }
 
     public function test_names_have_one_spelling_and_a_second_of_the_same_city_must_be_confirmed(): void
@@ -325,13 +368,14 @@ class OrganizationTest extends TestCase
 
     public function test_invitation_whose_job_was_lost_can_be_sent_again(): void
     {
-        [, $token] = $this->administrator();
+        [$admin, $token] = $this->administrator();
         $this->useRedisQueue();
         $id = $this->addOrganization($token)->json('id');
         Redis::del('queues:default');
         $resend = fn (string $id) => $this->as($token)->postJson(self::URL."/$id/invitation");
 
         $resend($id)->assertNoContent();
+        $this->assertSame([['allowed', 'invitation_sent', $admin, $this->owner()->table('staff_memberships')->value('user_id')]], $this->audit('invitation_sent'));
         $first = $this->sender->lastInvitation();
         $resend($id)->assertNoContent();
 
@@ -386,6 +430,86 @@ class OrganizationTest extends TestCase
         $this->runQueue();
 
         $this->assertSame(['+218920000012'], array_column($this->sender->invitations, 0));
+    }
+
+    /** The invitation is made while the replacement is not saved yet: whichever comes second must see the first. */
+    public function test_an_invitation_made_during_a_replacement_does_not_survive_it(): void
+    {
+        [$admin, $token] = $this->administrator();
+        $id = $this->addOrganization($token)->json('id');
+        $old = User::query()->where('phone', self::MANAGER)->sole();
+
+        $this->parallel([
+            fn () => Actor::run($admin, null, function () use ($id) {
+                Manager::replace(Organization::lock($id), '0920000012');
+                usleep(600_000);
+            }),
+            function () use ($old, $admin) {
+                usleep(300_000);
+                app(Invitations::class)->send($old, $admin);
+            },
+        ]);
+
+        $this->assertSame(0, $this->owner()->table('staff_invitations')->where('user_id', $old->id)->count());
+    }
+
+    public function test_a_replaced_manager_who_is_active_is_told(): void
+    {
+        [, $token] = $this->administrator();
+        $this->staff(self::MANAGER);
+        $id = $this->addOrganization($token)->json('id');
+        $this->takeNotices();
+
+        $this->as($token)->postJson(self::URL."/$id/manager", ['phone' => '0920000012'])->assertOk();
+
+        $this->assertSame([['sms', self::MANAGER, 'manager_role_ended']], $this->takeNotices());
+    }
+
+    /** Too many messages went to this phone in the last hour, so the job waits until one more is allowed. */
+    public function test_an_invitation_beyond_the_limit_is_sent_when_the_limit_allows(): void
+    {
+        [, $token] = $this->administrator();
+        $this->useRedisQueue();
+        $id = $this->addOrganization($token)->json('id');
+        Redis::del('queues:default');
+        foreach (range(1, 3) as $i) {
+            $this->as($token)->postJson(self::URL."/$id/invitation")->assertNoContent();
+        }
+        // Replaced and appointed again: the earlier invitation ended meanwhile.
+        $this->as($token)->postJson(self::URL."/$id/manager", ['phone' => '0920000012'])->assertOk();
+        $this->as($token)->postJson(self::URL."/$id/manager", ['phone' => self::MANAGER])->assertOk();
+
+        $this->runQueue();
+        $this->assertCount(3, $this->sender->invitations);
+        $waiting = Redis::zrange('queues:default:delayed', 0, -1, ['withscores' => true]);
+        $this->assertCount(1, $waiting);
+        $this->assertEqualsWithDelta(3600, current($waiting) - time(), 60);
+
+        // An hour later. The counter has the clock of Redis, so the limit is raised instead.
+        config(['medova.limits.sends_per_destination_per_hour' => 4]);
+        $this->travel(61)->minutes();
+        $this->runQueue();
+
+        $this->assertCount(4, $this->sender->invitations);
+        $this->acceptInvitation()->assertNoContent();
+    }
+
+    public function test_a_job_that_never_gets_through_gives_up_and_says_so_without_personal_data(): void
+    {
+        [, $token] = $this->administrator();
+        $this->useRedisQueue();
+        $this->addOrganization($token)->assertStatus(201);
+        config(['medova.limits.sends_per_destination_per_hour' => 0]);
+        Log::spy();
+
+        foreach (range(1, 12) as $i) {
+            $this->runQueue();
+            $this->travel(61)->minutes();
+        }
+
+        $this->assertSame([0, 0], [Redis::llen('queues:default'), Redis::zcard('queues:default:delayed')]);
+        $user = $this->owner()->table('staff_memberships')->value('user_id');
+        Log::shouldHaveReceived('error')->with('Invitation not sent', ['user_id' => $user])->once();
     }
 
     public function test_an_invitation_stays_while_the_person_manages_another_institution(): void
@@ -461,6 +585,110 @@ class OrganizationTest extends TestCase
         $refuse('future_contract_exists', ['starts_on' => $this->day(5), 'reference' => 'T-3']);
     }
 
+    public function test_a_contract_that_starts_too_far_ahead_does_not_replace_one(): void
+    {
+        [, $token] = $this->administrator();
+        $id = $this->addOrganization($token)->json('id');
+        $year = now('Africa/Tripoli')->addYearNoOverflow();
+
+        $this->replaceContract($token, $id, ['starts_on' => $year->copy()->addDay()->toDateString()])->assertStatus(422)->assertJsonPath('error.fields', fn (array $fields) => array_keys($fields) === ['contract.starts_on']);
+        $this->replaceContract($token, $id, ['starts_on' => $year->toDateString()])->assertStatus(201);
+    }
+
+    /** A mistyped year, for example. The corrected one may keep the reference. */
+    public function test_a_first_contract_that_has_not_started_can_be_corrected(): void
+    {
+        [$admin, $token] = $this->administrator();
+        $wrong = $this->addOrganization($token, ['contract' => $this->contract(['starts_on' => $this->day(300)])]);
+        [$id, $contract] = [$wrong->json('id'), $wrong->json('contracts.0.id')];
+        $right = ['starts_on' => $this->day(0), 'reference' => 'T-1'];
+
+        // Not by accident: without saying so, a waiting contract stays.
+        $this->replaceContract($token, $id, $right)->assertStatus(422)->assertJsonPath('error.code', 'future_contract_exists');
+        $this->replaceContract($token, $id, ['starts_on' => $this->day(-1)], corrects: $contract)->assertStatus(422)->assertJsonPath('error.code', 'contract_starts_in_past');
+        $this->replaceContract($token, $id, $right, corrects: 'x')->assertStatus(422)->assertJsonPath('error.code', 'validation_failed');
+        $corrected = $this->replaceContract($token, $id, $right, corrects: $contract)->assertStatus(201);
+
+        // The void one stays readable with its rates, and counts for nothing.
+        $this->assertSame([[true, ['consultation' => 321, 'laboratory' => 4567]], [false, ['consultation' => 777]]], array_map(fn (array $c) => [$c['voided'], $c['rates']], $corrected->json('contracts')));
+        $this->assertSame([777, 777, null], [$this->rate($id, 'consultation', $this->day(0)), $this->rate($id, 'consultation', $this->day(400)), $this->rate($id, 'laboratory', $this->day(400))]);
+        $this->assertSame([['allowed', 'contract_voided', $admin, $contract], ['allowed', 'contract_replaced', $admin, $id]], $this->audit('contract%'));
+    }
+
+    /** The present contract runs on to the day before the corrected one, whether that is earlier or later. */
+    #[TestWith([5])]
+    #[TestWith([100])]
+    #[TestWith([1])]
+    public function test_a_correction_moves_the_end_of_the_present_contract(int $days): void
+    {
+        [, $token] = $this->administrator();
+        $id = $this->addOrganization($token)->json('id');
+        $waiting = $this->replaceContract($token, $id, ['starts_on' => $this->day(50)], ['consultation' => 555])->json('contracts.0.id');
+
+        $this->replaceContract($token, $id, ['starts_on' => $this->day($days)], corrects: $waiting)->assertStatus(201);
+
+        $this->assertSame([321, 777], [$this->rate($id, 'consultation', $this->day($days - 1)), $this->rate($id, 'consultation', $this->day($days))]);
+        $this->assertSame($this->day($days - 1), $this->owner()->table('institution_contracts')->where('reference', 'T-1')->value('ends_on'));
+    }
+
+    /** Its own end was agreed, so a correction does not carry it past that. */
+    public function test_a_correction_never_extends_a_contract_beyond_the_agreed_end(): void
+    {
+        [, $token] = $this->administrator();
+        $id = $this->addOrganization($token, ['contract' => $this->contract(['ends_on' => $this->day(60)])])->json('id');
+        $waiting = $this->replaceContract($token, $id, ['starts_on' => $this->day(50)], ['consultation' => 555])->json('contracts.0.id');
+
+        $this->replaceContract($token, $id, ['starts_on' => $this->day(100)], corrects: $waiting)->assertStatus(201);
+
+        $this->assertSame([321, null, null, 777], array_map(fn (int $days) => $this->rate($id, 'consultation', $this->day($days)), [60, 61, 99, 100]));
+    }
+
+    public function test_only_the_waiting_contract_of_the_institution_can_be_corrected(): void
+    {
+        [, $token] = $this->administrator();
+        $first = $this->addOrganization($token);
+        $id = $first->json('id');
+        $other = $this->addOrganization($token, ['name' => 'عيادة أخرى', 'contract' => $this->contract(['starts_on' => $this->day(9)])])->json('contracts.0.id');
+        $refuse = fn (string $contract) => $this->replaceContract($token, $id, ['starts_on' => $this->day(5), 'reference' => 'T-3'], corrects: $contract)->assertStatus(422)->assertJsonPath('error.code', 'contract_not_correctable');
+
+        $refuse($first->json('contracts.0.id')); // It has started.
+        $refuse($other);
+        $waiting = $this->replaceContract($token, $id, ['starts_on' => $this->day(7)])->json('contracts.0.id');
+        $this->replaceContract($token, $id, ['starts_on' => $this->day(8)], corrects: $waiting)->assertStatus(201);
+        $refuse($waiting); // It is void already.
+    }
+
+    public function test_two_corrections_at_once_make_one(): void
+    {
+        [, $token] = $this->administrator();
+        $added = $this->addOrganization($token, ['contract' => $this->contract(['starts_on' => $this->day(300)])]);
+        [$id, $contract] = [$added->json('id'), $added->json('contracts.0.id')];
+
+        $results = $this->parallel(array_map(fn (int $n) => fn () => $this->replaceContract($token, $id, ['starts_on' => $this->day($n), 'reference' => "T-$n"], corrects: $contract)->status(), [2, 3]));
+
+        sort($results);
+        $this->assertSame([201, 422], $results);
+        $this->assertSame([2, 1], [$this->owner()->table('institution_contracts')->count(), $this->owner()->table('institution_contracts')->whereNull('voided_at')->count()]);
+    }
+
+    public function test_a_contract_that_started_today_is_replaced_from_tomorrow(): void
+    {
+        [, $token] = $this->administrator();
+        $id = $this->addOrganization($token, ['contract' => $this->contract(['starts_on' => $this->day(0)])])->json('id');
+
+        $this->replaceContract($token, $id, ['starts_on' => $this->day(1)])->assertStatus(201)->assertJsonPath('contracts.1.ends_on', $this->day(0));
+        $this->assertSame([321, 777], [$this->rate($id, 'consultation', $this->day(0)), $this->rate($id, 'consultation', $this->day(1))]);
+    }
+
+    /** The last agreed day of one is the first of the other, so it goes to the new one. */
+    public function test_a_contract_may_start_on_the_last_day_of_the_present_one(): void
+    {
+        [, $token] = $this->administrator();
+        $id = $this->addOrganization($token, ['contract' => $this->contract(['ends_on' => $this->day(5)])])->json('id');
+
+        $this->replaceContract($token, $id, ['starts_on' => $this->day(5)])->assertStatus(201)->assertJsonPath('contracts.1.ends_on', $this->day(4));
+    }
+
     public function test_the_services_of_a_new_contract_depend_on_the_type_too(): void
     {
         [, $token] = $this->administrator();
@@ -477,7 +705,10 @@ class OrganizationTest extends TestCase
         $this->replaceContract($token, $id, ['starts_on' => $this->day(0)])->assertStatus(201)->assertJsonPath('contracts.1.ends_on', $this->day(-1));
 
         // This one ended a while ago, so nothing is taken from it, and the gap stays without a rate.
-        $ended = $this->addOrganization($token, ['name' => 'عيادة منتهية', 'contract' => $this->contract(['ends_on' => $this->day(-20)])])->json('id');
+        $end = $this->day(-20);
+        $this->travel(-30)->days();
+        $ended = $this->addOrganization($token, ['name' => 'عيادة منتهية', 'contract' => $this->contract(['ends_on' => $end])])->json('id');
+        $this->travelBack();
         $this->replaceContract($token, $ended, ['starts_on' => $this->day(-10)])->assertStatus(201)->assertJsonPath('contracts.1.ends_on', $this->day(-20));
         $this->assertSame([321, null, 777], array_map(fn (int $days) => $this->rate($ended, 'consultation', $this->day($days)), [-20, -15, -10]));
     }
@@ -516,6 +747,18 @@ class OrganizationTest extends TestCase
             ['allowed', 'organization_suspended_contract_breach', $admin, $id],
             ['allowed', 'organization_reactivated', $admin, $id],
         ], $this->audit('organization%'));
+    }
+
+    public function test_two_suspensions_at_once_make_one(): void
+    {
+        [, $token] = $this->administrator();
+        $id = $this->addOrganization($token)->json('id');
+
+        $results = $this->parallel(array_map(fn (string $reason) => fn () => $this->as($token)->postJson(self::URL."/$id/suspend", ['reason' => $reason])->status(), ['contract_breach', 'safety_concern']));
+
+        sort($results);
+        $this->assertSame([204, 422], $results);
+        $this->assertCount(1, $this->audit('organization_suspended%'));
     }
 
     public function test_the_list_is_in_pages_with_the_newest_first(): void

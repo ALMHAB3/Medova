@@ -22,6 +22,9 @@ final class OrganizationRequest extends ContractRequest
 
     public function rules(): array
     {
+        $rules = parent::rules();
+        $rules['contract.ends_on'][] = 'after_or_equal:'.Contract::day();
+        unset($rules['corrects']);
         $text = ['bail', 'required', 'string', 'min:2', 'regex:/^(?=.*\p{L})\P{C}+$/Du'];
 
         return [
@@ -30,7 +33,12 @@ final class OrganizationRequest extends ContractRequest
             'city' => [...$text, 'max:60'],
             'manager_phone' => ['bail', 'required', ...Contact::rules('sms')],
             'confirm_duplicate' => ['boolean:strict'],
-        ] + parent::rules();
+        ] + $rules;
+    }
+
+    public function messages(): array
+    {
+        return ['contract.ends_on.after_or_equal' => 'لا تُضاف مؤسسة بعقد انتهى، ولا ينتهي العقد قبل بدايته.'] + parent::messages();
     }
 
     protected function organizationType(): ?string

@@ -189,6 +189,7 @@ return [
         'contract.signed_on' => 'تاريخ توقيع العقد',
         'contract.starts_on' => 'تاريخ بداية العقد',
         'contract.ends_on' => 'تاريخ نهاية العقد',
+        'corrects' => 'العقد المراد تصحيحه',
         'reason' => 'السبب',
         'before' => 'موضع الصفحة',
         'services' => ['consultation' => 'الكشف', 'laboratory' => 'المختبر', 'pharmacy' => 'الصيدلية', 'follow_up' => 'المراجعة'],

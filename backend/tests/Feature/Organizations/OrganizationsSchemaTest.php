@@ -2,10 +2,13 @@
 
 namespace Tests\Feature\Organizations;
 
+use App\Modules\Organizations\Contract;
 use App\Modules\Shared\Actor;
+use Carbon\CarbonImmutable;
 use Illuminate\Database\Connection;
 use Illuminate\Support\Facades\DB;
 use PDOException;
+use PHPUnit\Framework\Attributes\TestWith;
 use Tests\Support\AddsOrganizations;
 use Tests\Support\CommitsData;
 use Tests\Support\RegistersPatients;
@@ -32,7 +35,7 @@ class OrganizationsSchemaTest extends TestCase
         $this->assertSame([
             'commission_rates INSERT' => 'contract_id,service_type,rate_bps',
             'institution_contracts INSERT' => 'organization_id,reference,signed_on,starts_on,ends_on',
-            'institution_contracts UPDATE' => 'ends_on',
+            'institution_contracts UPDATE' => 'ends_on,voided_at',
             'organizations INSERT' => 'name,type,city',
             'organizations UPDATE' => 'status,suspension_reason',
             'staff_memberships INSERT' => 'organization_id,user_id,role',
@@ -45,12 +48,13 @@ class OrganizationsSchemaTest extends TestCase
 
     public function test_database_itself_refuses_organization_without_contract(): void
     {
-        $this->assertRefusedAtCommit('23514', fn (Connection $db) => $this->organizationRow($db));
-        $this->assertRefusedAtCommit('23514', function (Connection $db) {
+        $this->assertRefusedAtCommit('an organization needs a contract', fn (Connection $db) => $this->organizationRow($db));
+        $this->assertRefusedAtCommit('an organization needs a contract', fn (Connection $db) => $this->managerRow($db, $this->organizationRow($db)));
+        $this->assertRefusedAtCommit('a contract needs a rate', function (Connection $db) {
             $this->contractRow($db, $id = $this->organizationRow($db));
             $this->managerRow($db, $id);
         });
-        $this->assertRefusedAtCommit('23514', fn (Connection $db) => $this->rateRow($db, $this->contractRow($db, $this->organizationRow($db)))); // No manager.
+        $this->assertRefusedAtCommit('an organization needs a manager', fn (Connection $db) => $this->rateRow($db, $this->contractRow($db, $this->organizationRow($db))));
         $this->assertSame(0, $this->owner()->table('organizations')->count());
 
         $this->complete();
@@ -75,7 +79,7 @@ class OrganizationsSchemaTest extends TestCase
     {
         $id = $this->complete(['ends_on' => '2026-03-01']);
 
-        $this->assertRefusedAtCommit('23514', fn (Connection $db) => $this->contractRow($db, $id, ['reference' => 'T-2', 'starts_on' => '2026-03-02']));
+        $this->assertRefusedAtCommit('a contract needs a rate', fn (Connection $db) => $this->contractRow($db, $id, ['reference' => 'T-2', 'starts_on' => '2026-03-02']));
     }
 
     public function test_overlapping_contracts_are_refused_by_database(): void
@@ -105,14 +109,115 @@ class OrganizationsSchemaTest extends TestCase
         }
         // A rate that is added later would change the contract as well.
         $this->assertState('42501', fn () => $this->rateRow($this->owner(), $contract, ['service_type' => 'pharmacy']));
-        // An end needs a successor on the next day, and then stays.
-        $this->assertState('23514', fn () => $this->owner()->table('institution_contracts')->update(['ends_on' => '2026-03-01']));
-        $this->owner()->transaction(function (Connection $db) use ($id) {
-            $db->table('institution_contracts')->update(['ends_on' => '2026-03-01']);
-            $this->rateRow($db, $this->contractRow($db, $id, ['reference' => 'T-2', 'starts_on' => '2026-03-02']));
+        // An end needs a successor on the next day.
+        $this->assertState('23514', fn () => $this->owner()->table('institution_contracts')->update(['ends_on' => $this->day(5)]), 'another one follows');
+        $this->succeed($this->owner(), $id, $this->day(5));
+        foreach ([[null, '23P01'], [$this->day(6), '23P01'], [$this->day(4), '23514']] as [$end, $state]) {
+            $this->assertState($state, fn () => $this->owner()->table('institution_contracts')->where('id', $contract)->update(['ends_on' => $end]));
+        }
+    }
+
+    /** Money was computed from these days. As the owner, and as the application for an administrator. */
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function test_no_day_before_today_changes_its_contract(bool $asOwner): void
+    {
+        $id = $this->complete();
+        $admin = $this->staff(self::ADMIN, 'administrator');
+        $run = fn (\Closure $work) => $asOwner ? $this->owner()->transaction($work) : Actor::run($admin, null, fn () => $work(DB::connection()));
+        $rate = fn (int $day) => Actor::run($admin, null, fn () => Contract::rateFor($id, 'consultation', CarbonImmutable::parse($this->day($day))));
+
+        foreach ([-2, -100] as $end) {
+            $this->assertState('42501', fn () => $run(fn (Connection $db) => $this->succeed($db, $id, $this->day($end))));
+        }
+        $this->assertSame([321, 321], [$rate(-1), $rate(0)]);
+
+        $run(fn (Connection $db) => $this->succeed($db, $id, $this->day(-1))); // From today: that is allowed.
+        $this->assertSame([321, 777], [$rate(-1), $rate(0)]);
+        // The new one has started, so neither can it be taken away, nor the first one extended over it.
+        $this->assertState('42501', fn () => $run(fn (Connection $db) => $db->table('institution_contracts')->where('reference', 'T-2')->update(['voided_at' => now()])));
+        $this->assertState('23P01', fn () => $run(fn (Connection $db) => $db->table('institution_contracts')->where('reference', 'T-1')->update(['ends_on' => null])));
+        $this->assertSame([321, 777], [$rate(-1), $rate(0)]);
+    }
+
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function test_a_contract_that_truly_ended_stays_so_and_only_uncovered_days_are_filled(bool $asOwner): void
+    {
+        $id = $this->complete(['ends_on' => $this->day(-20)]);
+        $admin = $this->staff(self::ADMIN, 'administrator');
+        $run = fn (\Closure $work) => $asOwner ? $this->owner()->transaction($work) : Actor::run($admin, null, fn () => $work(DB::connection()));
+        $add = fn (int $from) => $run(fn (Connection $db) => $this->rateRow($db, $this->contractRow($db, $id, ['reference' => 'T-2', 'starts_on' => $this->day($from)]), ['rate_bps' => 777]));
+
+        foreach ([null, $this->day(-10), $this->day(-30), $this->day(5)] as $end) {
+            $this->assertState('42501', fn () => $run(fn (Connection $db) => $db->table('institution_contracts')->update(['ends_on' => $end])));
+        }
+        $this->assertState('23P01', fn () => $add(-20));
+        $add(-19);
+    }
+
+    /** Void once, and only before its first day. */
+    public function test_only_a_contract_that_has_not_started_can_be_voided_and_never_undone(): void
+    {
+        $started = $this->complete(['starts_on' => $this->day(0)]);
+        $contracts = fn (string $organization, string $reference = 'T-1') => $this->owner()->table('institution_contracts')->where('organization_id', $organization)->where('reference', $reference);
+        $this->assertState('42501', fn () => $contracts($started)->update(['voided_at' => now()]));
+
+        // The only one cannot simply go.
+        $alone = $this->complete(['starts_on' => $this->day(1)]);
+        $this->assertState('23514', fn () => $contracts($alone)->update(['voided_at' => now()]), 'an organization needs a contract');
+
+        // Nor may it leave the one before it without the end that was agreed.
+        $this->succeed($this->owner(), $started, $this->day(5));
+        $this->assertState('23514', fn () => $contracts($started, 'T-2')->update(['voided_at' => now()]), 'another one follows');
+        $this->owner()->transaction(function () use ($contracts, $started) {
+            $contracts($started, 'T-2')->update(['voided_at' => '2020-01-01']);
+            $contracts($started)->update(['ends_on' => null]);
         });
-        foreach ([null, '2026-03-02'] as $end) {
-            $this->assertState('42501', fn () => $this->owner()->table('institution_contracts')->where('id', $contract)->update(['ends_on' => $end]));
+
+        $this->assertGreaterThan(now()->subMinute()->toDateTimeString(), $contracts($started, 'T-2')->value('voided_at')); // Whatever the caller says.
+        foreach ([['voided_at' => null], ['voided_at' => now()], ['ends_on' => $this->day(50)]] as $change) {
+            $this->assertState('42501', fn () => $contracts($started, 'T-2')->update($change));
+        }
+        $has = fn (int $day) => $this->owner()->scalar('select app.organization_has_contract(?, ?)', [$started, $this->day($day)]);
+        $this->assertSame([false, true, true], [$has(-1), $has(0), $has(6)]);
+        // Its days and its reference are free again.
+        $this->succeed($this->owner(), $started, $this->day(5));
+    }
+
+    public function test_a_void_contract_does_not_count_as_one(): void
+    {
+        $id = $this->complete(['starts_on' => $this->day(1), 'ends_on' => $this->day(9)]);
+        $this->owner()->transaction(function (Connection $db) use ($id) {
+            $db->table('institution_contracts')->update(['voided_at' => now()]);
+            $this->rateRow($db, $this->contractRow($db, $id, ['starts_on' => $this->day(20)]));
+        });
+
+        $this->assertFalse($this->owner()->scalar('select app.organization_has_contract(?, ?)', [$id, $this->day(5)]));
+    }
+
+    public function test_a_membership_ends_once(): void
+    {
+        $id = $this->complete();
+        $old = $this->owner()->table('staff_memberships')->value('id');
+        $this->owner()->transaction(function (Connection $db) use ($id) {
+            $db->table('staff_memberships')->update(['ended_at' => '2099-01-01']);
+            $this->managerRow($db, $id);
+        });
+
+        // The time is that of the database, whatever the caller says.
+        $this->assertLessThan(now()->addMinute()->toDateTimeString(), $this->owner()->table('staff_memberships')->where('id', $old)->value('ended_at'));
+        foreach ([null, now()] as $end) {
+            $this->assertState('42501', fn () => $this->owner()->table('staff_memberships')->where('id', $old)->update(['ended_at' => $end]));
+        }
+    }
+
+    public function test_a_reason_belongs_to_a_suspension(): void
+    {
+        $this->complete();
+
+        foreach ([['status' => 'suspended'], ['suspension_reason' => 'contract_breach'], ['status' => 'suspended', 'suspension_reason' => 'Some text']] as $change) {
+            $this->assertState('23514', fn () => $this->owner()->table('organizations')->update($change));
         }
     }
 
@@ -131,8 +236,8 @@ class OrganizationsSchemaTest extends TestCase
     {
         $id = $this->complete();
 
-        $this->assertState('23514', fn () => $this->owner()->table('staff_memberships')->update(['ended_at' => now()]));
-        $this->assertState('23514', fn () => $this->owner()->table('staff_memberships')->delete());
+        $this->assertState('23514', fn () => $this->owner()->table('staff_memberships')->update(['ended_at' => DB::raw('clock_timestamp()')]), 'an organization needs a manager');
+        $this->assertState('23514', fn () => $this->owner()->table('staff_memberships')->delete(), 'an organization needs a manager');
         $this->assertState('23505', fn () => $this->managerRow($this->owner(), $id));
         $this->patient();
         $this->assertState('23503', fn () => $this->owner()->table('staff_memberships')->insert(['organization_id' => $id, 'user_id' => $this->userId(), 'role' => 'doctor']));
@@ -140,7 +245,8 @@ class OrganizationsSchemaTest extends TestCase
 
     public function test_only_administrators_write_and_only_they_and_finance_read(): void
     {
-        $id = $this->complete();
+        $id = $this->complete(['ends_on' => '2026-03-01']);
+        $contract = $this->owner()->table('institution_contracts')->value('id');
         $people = [
             'administrator' => $this->staff(self::ADMIN, 'administrator'),
             'finance' => $this->staff('+218920000002', 'finance'),
@@ -159,6 +265,11 @@ class OrganizationsSchemaTest extends TestCase
 
             if ($who !== 'administrator') {
                 $this->assertState('42501', fn () => Actor::run($person, null, fn () => DB::insert("insert into organizations (name, type, city) values ('xx', 'clinic', 'xx')")));
+                // A rate for a saved contract is refused to everyone, so the message tells the reasons apart.
+                $this->assertState('42501', fn () => Actor::run($person, null, fn () => DB::table('institution_contracts')->insert($this->contract(['reference' => 'T-2', 'starts_on' => '2026-04-01']) + ['organization_id' => $id])), 'row-level security');
+                $this->owner()->statement('alter table commission_rates disable trigger check_rate');
+                $this->assertState('42501', fn () => Actor::run($person, null, fn () => DB::table('commission_rates')->insert(['contract_id' => $contract, 'service_type' => 'follow_up', 'rate_bps' => 321])), 'row-level security');
+                $this->owner()->statement('alter table commission_rates enable trigger check_rate');
                 $this->assertState('42501', fn () => Actor::run($person, $id, fn () => DB::table('staff_memberships')->insert(['organization_id' => $id, 'user_id' => $people['support'], 'role' => 'manager'])));
             }
         }
@@ -194,6 +305,15 @@ class OrganizationsSchemaTest extends TestCase
         return $db->table('institution_contracts')->insertGetId($change + $this->contract() + ['organization_id' => $organization]);
     }
 
+    /** Ends the present contract on that day and adds one from the next. */
+    private function succeed(Connection $db, string $organization, string $end): void
+    {
+        $db->transaction(function (Connection $db) use ($organization, $end) {
+            $db->table('institution_contracts')->where('organization_id', $organization)->where('reference', 'T-1')->update(['ends_on' => $end]);
+            $this->rateRow($db, $this->contractRow($db, $organization, ['reference' => 'T-2', 'starts_on' => CarbonImmutable::parse($end)->addDay()->toDateString()]), ['rate_bps' => 777]);
+        });
+    }
+
     private function rateRow(Connection $db, string $contract, array $change = []): void
     {
         $db->table('commission_rates')->insert($change + ['contract_id' => $contract, 'service_type' => 'consultation', 'rate_bps' => 321]);
@@ -207,24 +327,25 @@ class OrganizationsSchemaTest extends TestCase
     }
 
     /** Every statement succeeds, and only the end of the transaction does not. */
-    private function assertRefusedAtCommit(string $state, \Closure $work): void
+    private function assertRefusedAtCommit(string $message, \Closure $work): void
     {
         $finished = false;
-        $this->assertState($state, function () use ($work, &$finished) {
+        $this->assertState('23514', function () use ($work, &$finished) {
             $this->owner()->transaction(function (Connection $db) use ($work, &$finished) {
                 $work($db);
                 $finished = true;
             });
-        });
+        }, $message);
         $this->assertTrue($finished);
     }
 
-    private function assertState(string $state, \Closure $work): void
+    private function assertState(string $state, \Closure $work, string $message = ''): void
     {
         try {
             $work();
         } catch (PDOException $e) {
             $this->assertSame($state, (string) $e->getCode(), $e->getMessage());
+            $this->assertStringContainsString($message, $e->getMessage());
 
             return;
         }

@@ -185,6 +185,9 @@ class InvitationsTest extends TestCase
         $this->assertThrows(fn () => Invitations::invite('0920000001', null), LogicException::class);
         $this->assertSame([], $this->sender->invitations);
 
+        $this->assertFalse($this->invitations()->send($user, null));
+        $this->assertSame([], $this->sender->invitations);
+        $this->giveWork($user);
         $this->assertTrue($this->invitations()->send($user, null));
         $this->accept()->assertNoContent();
     }
@@ -235,14 +238,14 @@ class InvitationsTest extends TestCase
 
     public function test_the_database_gives_no_invitation_to_an_account_that_has_a_password(): void
     {
-        $id = $this->staff(self::PHONE);
+        $id = $this->staff(self::PHONE, 'support');
         $renew = fn () => DB::scalar('select app.renew_invitation(?, ?)', [$id, str_repeat('a', 64)]);
-        $this->assertNull($renew());
+        $this->assertFalse($renew());
 
         // Even one that got there would not reset the password.
         $this->owner()->table('users')->update(['password' => null]);
         $user = User::query()->sole();
-        $this->invitations()->send($user, null);
+        $this->assertTrue($this->invitations()->send($user, null));
         $this->owner()->table('users')->update(['password' => Hash::make(self::PASSWORD)]);
         $this->accept(password: self::NEW_PASSWORD)->assertStatus(422)->assertJsonPath('error.code', 'invalid_invitation');
         $this->staffLogin(self::PHONE)->assertOk();
@@ -252,7 +255,7 @@ class InvitationsTest extends TestCase
     {
         $this->patient();
         $id = $this->staff(self::PHONE, change: ['email' => 'doctor@example.com']);
-        $this->assertNull(DB::scalar('select app.renew_invitation(?, ?)', [$this->userId(), str_repeat('a', 64)]));
+        $this->assertFalse(DB::scalar('select app.renew_invitation(?, ?)', [$this->userId(), str_repeat('a', 64)]));
 
         foreach ([$this->userId(), $id] as $user) {
             DB::select('select app.set_invited_email(?, ?)', [$user, 'x@example.com']);
@@ -272,9 +275,16 @@ class InvitationsTest extends TestCase
     private function invite(string $phone = '0920000001', ?string $email = null): User
     {
         $user = Actor::run(null, null, fn () => Invitations::invite($phone, $email));
+        $this->giveWork($user);
         $this->assertTrue($this->invitations()->send($user, null));
 
         return $user;
+    }
+
+    /** Nobody is invited for nothing. */
+    private function giveWork(User $user): void
+    {
+        $this->owner()->table('platform_roles')->insertOrIgnore(['user_id' => $user->id, 'role' => 'support']);
     }
 
     private function accept(?string $token = null, string $password = self::PASSWORD): TestResponse

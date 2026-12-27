@@ -57,8 +57,8 @@ final class Invitations
     }
 
     /**
-     * Sends a new token, which replaces the earlier one, and lives 48 hours. False if the account is active already:
-     * then there is nothing to accept.
+     * Sends a new token, which replaces the earlier one, and lives 48 hours. False if the account is active already, or
+     * if the person has no work any more: then there is nothing to accept.
      *
      * @param  ?string  $by  the user who invites, for the audit
      */
@@ -77,7 +77,7 @@ final class Invitations
         try {
             $pending = Actor::run($by, null, function () use ($user, $token) {
                 if (! DB::scalar('select app.renew_invitation(?, ?)', [$user->id, self::hash($token)])) {
-                    return false; // Accepted meanwhile.
+                    return false; // Accepted or lost the work meanwhile.
                 }
                 Audit::allowed('invitation_sent', null, 'user', $user->id);
 

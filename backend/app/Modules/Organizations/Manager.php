@@ -32,9 +32,11 @@ final class Manager
         if ($new->id === $old->id) {
             throw new ApiError('already_manager', 'هذا الشخص هو مدير المؤسسة الآن.', 422);
         }
-        // Not now(), the start of this transaction: it may have waited for one that appointed the present manager.
-        self::active($organization->id)->update(['ended_at' => DB::raw('clock_timestamp()')]);
+        self::active($organization->id)->update(['ended_at' => now()]); // The database puts its own time.
         Invitations::endIfWithoutWork($old->id);
+        if ($old->isActive()) { // Otherwise there was only an invitation, which has just ended.
+            AccountNotices::securityChanged($old, 'manager_role_ended');
+        }
         self::save($organization->id, $new);
         Audit::allowed('organization_manager_replaced', null, 'organization', $organization->id);
     }

@@ -35,9 +35,9 @@ final class CreateOrganization
     /** Two that are added at the same moment, as by a second click, wait for each other here. */
     private static function refuseDuplicate(string $name, string $city): void
     {
-        DB::select("select pg_advisory_xact_lock(hashtextextended('organization:' || lower(?) || ':' || lower(?), 0))", [$name, $city]);
+        DB::select("select pg_advisory_xact_lock(hashtextextended('organization:' || app.comparable_name(?) || ':' || app.comparable_name(?), 0))", [$name, $city]);
 
-        if (Organization::query()->whereRaw('lower(name) = lower(?) and lower(city) = lower(?)', [$name, $city])->exists()) {
+        if (Organization::query()->whereRaw('app.comparable_name(name) = app.comparable_name(?) and app.comparable_name(city) = app.comparable_name(?)', [$name, $city])->exists()) {
             throw new ApiError('organization_exists', 'توجد مؤسسة بهذا الاسم في هذه المدينة. إن كانت مؤسسة أخرى فعلًا، فأكّد إضافتها.', 422);
         }
     }

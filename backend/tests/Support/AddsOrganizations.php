@@ -41,9 +41,9 @@ trait AddsOrganizations
         return $this->as($token)->postJson('/api/v1/admin/organizations', $this->valid($change));
     }
 
-    protected function replaceContract(string $token, string $id, array $contract, array $rates = ['consultation' => 777]): TestResponse
+    protected function replaceContract(string $token, string $id, array $contract, array $rates = ['consultation' => 777], ?string $corrects = null): TestResponse
     {
-        return $this->as($token)->postJson("/api/v1/admin/organizations/$id/contracts", ['contract' => $this->contract($contract + ['reference' => 'T-2']), 'rates' => $rates]);
+        return $this->as($token)->postJson("/api/v1/admin/organizations/$id/contracts", ['contract' => $this->contract($contract + ['reference' => 'T-2']), 'rates' => $rates] + ($corrects === null ? [] : ['corrects' => $corrects]));
     }
 
     protected function acceptInvitation(?string $token = null): TestResponse

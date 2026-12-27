@@ -45,7 +45,7 @@ final class OrganizationController
 
     public function replaceContract(ContractRequest $request, string $organization): JsonResponse
     {
-        return response()->json(self::shown(ReplaceContract::handle($organization, $request->contract(), $request->rates())), 201);
+        return response()->json(self::shown(ReplaceContract::handle($organization, $request->contract(), $request->rates(), $request->validated('corrects'))), 201);
     }
 
     public function suspend(Request $request, string $organization): Response
