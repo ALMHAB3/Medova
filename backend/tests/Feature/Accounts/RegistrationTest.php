@@ -2,6 +2,7 @@
 
 namespace Tests\Feature\Accounts;
 
+use App\Modules\Accounts\CodeDeliveryFailed;
 use App\Modules\Accounts\Patient;
 use App\Modules\Shared\Actor;
 use App\Modules\Shared\FileNumber;
@@ -12,10 +13,12 @@ use Illuminate\Support\Facades\Log;
 use Normalizer;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\TestWith;
+use RuntimeException;
 use Tests\Support\CommitsData;
 use Tests\Support\RegistersPatients;
 use Tests\Support\RunsInParallel;
 use Tests\TestCase;
+use TypeError;
 
 class RegistrationTest extends TestCase
 {
@@ -269,10 +272,13 @@ class RegistrationTest extends TestCase
         $this->register($form)->assertStatus(202);
     }
 
-    #[TestWith(['sms'])]
-    #[TestWith(['email'])]
-    public function test_failed_delivery_returns_503_and_does_not_count(string $channel): void
+    #[TestWith(['sms', CodeDeliveryFailed::class])]
+    #[TestWith(['email', CodeDeliveryFailed::class])]
+    #[TestWith(['sms', RuntimeException::class])]
+    #[TestWith(['sms', TypeError::class])]
+    public function test_failed_delivery_returns_503_and_does_not_count(string $channel, string $failure): void
     {
+        $this->sender->failure = $failure;
         $this->sender->down = true;
         for ($i = 0; $i < 12; $i++) {
             $this->register(['channel' => $channel])->assertStatus(503)->assertJsonPath('error.code', 'delivery_failed');
@@ -314,6 +320,14 @@ class RegistrationTest extends TestCase
             'too long' => ['family_name', str_repeat('م', 51)],
             'digit in name' => ['father_name', 'علي2'],
             'two spaces' => ['first_name', 'عبد  الرحمن'],
+            'one letter with marks' => ['first_name', "م\u{064E}\u{0651}"],
+            'one letter and tatweel' => ['first_name', 'مـــ'],
+            'four marks on a letter' => ['first_name', "م\u{064E}\u{0651}\u{064E}\u{0651}حمد"],
+            'mark first' => ['first_name', "\u{064E}محمد"],
+            'two scripts' => ['first_name', 'محمد Ali'],
+            'two scripts in a word' => ['first_name', 'محمدAli'],
+            'cyrillic' => ['first_name', 'Иван'],
+            'hebrew mark' => ['first_name', "محم\u{05B0}د"],
             'markup' => ['first_name', '<b>علي</b>'],
             'list' => ['first_name', ['علي']],
             'dash at the end' => ['family_name', 'علي-'],
@@ -334,6 +348,7 @@ class RegistrationTest extends TestCase
             'long password' => ['password', str_repeat('a', 129)],
             'password with username' => ['password', 'my TEST_user 1'],
             'password with phone' => ['password', 'abc0910000001'],
+            'password with phone in groups' => ['password', 'x 091-000 00.01 y'],
             'password with phone in arabic digits' => ['password', 'كلمة٩١٠٠٠٠٠٠١'],
             'channel' => ['channel', 'whatsapp'],
             'device' => ['device_id', 'my-phone'],
@@ -341,16 +356,16 @@ class RegistrationTest extends TestCase
     }
 
     #[DataProvider('names')]
-    public function test_real_names_are_accepted(string $name): void
+    public function test_real_names_are_accepted(string $name, ?string $expected = null): void
     {
         $this->patient(['first_name' => $name]);
 
         $saved = Actor::run($this->owner()->table('users')->value('id'), null, fn () => Patient::query()->sole()->first_name);
-        $this->assertSame(Normalizer::normalize(trim($name)), $saved);
+        $this->assertSame($expected ?? Normalizer::normalize(trim($name)), $saved);
         $this->assertTrue(Normalizer::isNormalized($saved));
     }
 
-    /** @return array<string, array{string}> */
+    /** @return array<string, array{0: string, 1?: string}> */
     public static function names(): array
     {
         return [
@@ -358,6 +373,14 @@ class RegistrationTest extends TestCase
             'marks' => ['مُحَمَّد'],
             'decomposed hamza' => ["\u{0627}\u{0654}حمد"],
             'latin' => ["  O'Neil-Ali "],
+            'tifinagh' => ['ⵣⵉⵔⵉ'],
+            'latin with marks' => ["Ta\u{0323}\u{0301}ɣa"],
+            'farsi letters are kept' => ['علی کریم'],
+            'tatweel' => ['محـــمد', 'محمد'],
+            'mark after tatweel' => ["\u{0627}\u{0640}\u{0654}حمد", "\u{0623}حمد"],
+            'presentation forms' => ["\u{FEFB}\u{FEE1}", 'لام'],
+            'mathematical letters' => ['𝐀𝐥𝐢', 'Ali'],
+            'fifty letters with marks' => [str_repeat("م\u{064E}\u{0651}", 50)],
             'fifty letters' => [str_repeat('م', 50)],
         ];
     }
@@ -391,7 +414,7 @@ class RegistrationTest extends TestCase
         // A file number in use can be neither seen nor taken, and leaves the transaction usable for another number.
         $used = Actor::run($a, null, fn () => DB::table('patients')->value('file_number'));
         $c = $this->owner()->scalar('select uuidv7()');
-        $this->owner()->table('users')->insert(['id' => $c, 'kind' => 'staff', 'phone' => '+218910000003']);
+        $this->owner()->table('users')->insert(['id' => $c, 'kind' => 'patient', 'username' => 'third_user', 'password' => '$argon2id$fake', 'phone' => '+218910000003', 'phone_verified_at' => now()]);
         $row['user_id'] = $c;
         $this->assertSame([0, 1], Actor::run($c, null, fn () => [
             DB::table('patients')->insertOrIgnore(['file_number' => $used] + $row),
@@ -407,7 +430,9 @@ class RegistrationTest extends TestCase
 
         try {
             $this->sender->down = true;
-            $this->register()->assertStatus(503);
+            foreach ([CodeDeliveryFailed::class, RuntimeException::class] as $this->sender->failure) {
+                $this->register()->assertStatus(503);
+            }
             $this->sender->down = false;
             $first = $this->challenge();
             $code = $this->sender->lastCode();
@@ -415,8 +440,8 @@ class RegistrationTest extends TestCase
             $this->verify($first, $code)->assertStatus(422);
 
             $log = file_get_contents($file);
-            $this->assertStringContainsString('ApiError', $log); // The outage itself is worth a line.
-            foreach (['910000001', 'test@example.com', 'test_user', 'تجربة', 'long enough', $code] as $private) {
+            $this->assertStringContainsString('RuntimeException', $log); // The kind of outage is worth a line.
+            foreach (['910000001', 'Could not send', 'test@example.com', 'test_user', 'تجربة', 'long enough', $code] as $private) {
                 $this->assertStringNotContainsString($private, $log);
             }
         } finally {

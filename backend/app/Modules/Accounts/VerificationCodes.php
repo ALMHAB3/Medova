@@ -3,23 +3,28 @@
 namespace App\Modules\Accounts;
 
 use App\Modules\Shared\ApiError;
-use App\Modules\Shared\Http\AssignRequestId;
+use App\Modules\Shared\ClientKey;
+use App\Modules\Shared\KeyedHash;
+use App\Modules\Shared\RateLimit;
 use Closure;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Log;
 use LogicException;
 use Throwable;
 
 /**
  * Six-digit codes that prove someone holds a phone or an email. The table is closed to the application: it is
- * reached only through the functions of its migration, by the id of one challenge.
+ * reached only through the functions of its migration, by the id of one challenge. The purpose decides there how
+ * long a code lives: 48 hours for an invitation, otherwise 10 minutes.
  */
 final class VerificationCodes
 {
-    public function __construct(private readonly CodeSender $sender, private readonly SendLimit $limit) {}
+    public function __construct(private readonly CodeSender $sender) {}
 
     /**
-     * Sends a code and returns the challenge id.
+     * Sends a code and returns the challenge id. A new invitation ends the earlier ones to the same destination.
+     * Nothing else does: anyone can start a registration or recovery, and could so cancel the owner's code.
      *
      * @param  array<string, mixed>|Closure(): array<string, mixed>  $payload  kept encrypted and returned by consume;
      *                                                                         a closure runs only if the send is allowed
@@ -28,35 +33,67 @@ final class VerificationCodes
     public function issue(string $purpose, string $channel, string $to, array|Closure $payload = [], ?string $notice = null): string
     {
         $this->refuseTransaction(); // The provider may be slow, and its answer cannot be rolled back.
-
-        $destination = $this->hash('destination', "$channel:$to");
-        $ip = AssignRequestId::ip();
-        $giveBack = $this->limit->take($destination, $ip === null ? null : $this->hash('ip', $ip));
+        $giveBack = $this->countSend($purpose, $channel, $to);
         $id = null;
 
         try {
-            $code = sprintf('%06d', random_int(0, 999_999));
-            $id = DB::scalar('select app.issue_verification_code(?, ?, ?, ?)', [
-                $purpose,
-                $destination,
-                $notice === null ? $this->codeHash($purpose, $destination, $code) : bin2hex(random_bytes(32)),
-                Crypt::encryptString(json_encode(value($payload), JSON_THROW_ON_ERROR)),
-            ]);
-
-            $notice === null ? $this->sender->send($channel, $to, $code) : $this->sender->notice($channel, $to, $notice);
-
-            return $id;
+            $code = $notice === null ? $this->newCode() : null;
+            $id = $this->create($purpose, $channel, $to, value($payload), $code);
+            $this->deliver($channel, $to, $code, $notice);
         } catch (Throwable $e) {
             $giveBack();
             if ($id !== null) {
                 rescue(fn () => $this->remove($id));
             }
 
-            // The cause is not attached: a provider's message may contain the phone or the code.
-            throw $e instanceof CodeDeliveryFailed
-                ? new ApiError('delivery_failed', 'تعذر إرسال الرمز الآن. حاول مرة أخرى بعد قليل.', 503)
-                : $e;
+            throw $e;
         }
+
+        if ($purpose === 'invitation') {
+            DB::select('select app.replace_earlier_invitations(?)', [$id]);
+        }
+
+        return $id;
+    }
+
+    /**
+     * Counts as a send but sends nothing, and no code fits the challenge until fulfil gives it one. So an answer can
+     * be given before anything has looked whether the account exists.
+     */
+    public function reserve(string $purpose, string $channel, string $to): string
+    {
+        $this->refuseTransaction();
+        $giveBack = $this->countSend($purpose, $channel, $to);
+
+        try {
+            return $this->create($purpose, $channel, $to, [], null);
+        } catch (Throwable $e) {
+            $giveBack();
+            throw $e;
+        }
+    }
+
+    /**
+     * Sends the code of a reserved challenge. Returns false if it has ended meanwhile. If the delivery fails it can
+     * be called again, and then only the newest code fits.
+     *
+     * @param  array<string, mixed>  $payload
+     */
+    public function fulfil(string $challengeId, string $purpose, string $channel, string $to, array $payload = []): bool
+    {
+        $this->refuseTransaction();
+        $code = $this->newCode();
+        $destination = $this->destinationHash($channel, $to);
+
+        if (! DB::scalar('select app.fulfil_verification_code(?, ?, ?, ?, ?)', [
+            $challengeId, $purpose, $destination, $this->codeHash($purpose, $destination, $code), $this->encrypt($payload),
+        ])) {
+            return false;
+        }
+
+        $this->deliver($channel, $to, $code, null);
+
+        return true;
     }
 
     /**
@@ -72,7 +109,7 @@ final class VerificationCodes
 
         // Only one of several right answers at the same moment removes the challenge.
         if (! $try
-            || ! hash_equals($try->code_hash, $this->codeHash($purpose, $try->destination_hash, $code))
+            || ! hash_equals($try->code_hash ?? str_repeat('-', 64), $this->codeHash($purpose, $try->destination_hash, $code))
             || ! $this->remove($challengeId)) {
             throw new ApiError('invalid_code', 'الرمز غير صحيح أو انتهت صلاحيته. تأكد منه أو اطلب رمزًا جديدًا.', 422);
         }
@@ -86,20 +123,65 @@ final class VerificationCodes
         return DB::scalar('select app.purge_verification_codes()');
     }
 
+    /** @return Closure(): void gives the send back */
+    private function countSend(string $purpose, string $channel, string $to): Closure
+    {
+        // Per purpose, so that sends anyone can cause for one purpose do not use up those of another.
+        $limits = [['sends-to', "$purpose:$channel:$to", config('medova.limits.sends_per_destination_per_hour'), 3600]];
+
+        if ($client = ClientKey::current()) {
+            $limits[] = ['sends-by', $client, config('medova.limits.sends_per_client_per_hour'), 3600];
+        }
+
+        return RateLimit::take($limits);
+    }
+
+    /** @param  array<string, mixed>  $payload */
+    private function create(string $purpose, string $channel, string $to, array $payload, ?string $code): string
+    {
+        $destination = $this->destinationHash($channel, $to);
+
+        return DB::scalar('select app.issue_verification_code(?, ?, ?, ?)', [
+            $purpose, $destination, $code === null ? null : $this->codeHash($purpose, $destination, $code), $this->encrypt($payload),
+        ]);
+    }
+
+    private function deliver(string $channel, string $to, ?string $code, ?string $notice): void
+    {
+        try {
+            $notice === null ? $this->sender->send($channel, $to, $code) : $this->sender->notice($channel, $to, $notice);
+        } catch (Throwable $e) {
+            // Only the class, and not attached: a provider's message may repeat the phone and the code.
+            Log::error('Code not delivered', ['channel' => $channel, 'cause' => $e::class]);
+
+            throw new ApiError('delivery_failed', 'تعذر إرسال الرمز الآن. حاول مرة أخرى بعد قليل.', 503);
+        }
+    }
+
     private function remove(string $challengeId): bool
     {
         return (bool) DB::scalar('select app.remove_verification_code(?)', [$challengeId]);
     }
 
-    private function codeHash(string $purpose, string $destinationHash, string $code): string
+    private function newCode(): string
     {
-        return $this->hash('code', "$purpose:$destinationHash:$code");
+        return sprintf('%06d', random_int(0, 999_999));
     }
 
-    /** Keyed, because there are few codes and phone numbers: a plain hash of them could be reversed by trying all. */
-    private function hash(string $kind, string $value): string
+    /** @param  array<string, mixed>  $payload */
+    private function encrypt(array $payload): string
     {
-        return hash_hmac('sha256', $value, hash_hkdf('sha256', Crypt::getKey(), 32, "medova.verification.$kind"));
+        return Crypt::encryptString(json_encode($payload, JSON_THROW_ON_ERROR));
+    }
+
+    private function destinationHash(string $channel, string $to): string
+    {
+        return KeyedHash::of('verification.destination', "$channel:$to");
+    }
+
+    private function codeHash(string $purpose, string $destinationHash, string $code): string
+    {
+        return KeyedHash::of('verification.code', "$purpose:$destinationHash:$code");
     }
 
     private function refuseTransaction(): void

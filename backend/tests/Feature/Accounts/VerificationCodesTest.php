@@ -6,9 +6,12 @@ use App\Modules\Accounts\VerificationCodes;
 use App\Modules\Shared\Actor;
 use App\Modules\Shared\ApiError;
 use Illuminate\Database\QueryException;
+use Illuminate\Encryption\Encrypter;
+use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Redis;
 use LogicException;
+use PHPUnit\Framework\Attributes\TestWith;
 use Symfony\Component\HttpKernel\Exception\TooManyRequestsHttpException;
 use Tests\Support\CommitsData;
 use Tests\Support\RegistersPatients;
@@ -53,7 +56,7 @@ class VerificationCodesTest extends TestCase
         $this->assertCount(2, $tables);
 
         $functions = $this->owner()->select("select proconfig, proacl::text as acl from pg_proc where pronamespace = 'app'::regnamespace and prosecdef");
-        $this->assertGreaterThanOrEqual(4, count($functions));
+        $this->assertGreaterThanOrEqual(6, count($functions));
         foreach ($functions as $function) {
             $this->assertStringContainsString('search_path=pg_catalog, app, pg_temp', $function->proconfig);
             $this->assertDoesNotMatchRegularExpression('/[{,]=X/', $function->acl); // An entry without a name is PUBLIC.
@@ -103,7 +106,7 @@ class VerificationCodesTest extends TestCase
         $this->codes()->issue('some_purpose', 'sms', '+218910000002');
 
         // Move the oldest send out of the hour: one place is free again, not three.
-        $key = Redis::keys('code-sends:to:*');
+        $key = Redis::keys('limit:sends-to:*');
         $this->assertCount(2, $key);
         foreach ($key as $name) {
             $name = str_replace(config('database.redis.options.prefix'), '', $name);
@@ -115,13 +118,16 @@ class VerificationCodesTest extends TestCase
         $this->assertThrows(fn () => $this->codes()->issue('some_purpose', 'sms', self::PHONE), TooManyRequestsHttpException::class);
     }
 
-    public function test_ten_sends_an_hour_per_address(): void
+    public function test_sends_an_hour_per_client(): void
     {
+        $this->assertSame(60, config('medova.limits.sends_per_client_per_hour'));
+        config(['medova.limits.sends_per_client_per_hour' => 10]);
+        $this->withServerVariables(['REMOTE_ADDR' => '2001:db8:1:2::1']);
         foreach (range(0, 9) as $i) {
             $this->register(['phone' => "091000001$i"])->assertStatus(202);
         }
 
-        $response = $this->register(['phone' => '0910000020'])->assertStatus(429);
+        $response = $this->withServerVariables(['REMOTE_ADDR' => '2001:db8:1:2:ffff::9'])->register(['phone' => '0910000020'])->assertStatus(429);
         $this->assertEqualsWithDelta(3600, (int) $response->headers->get('Retry-After'), 30);
         $this->withServerVariables(['REMOTE_ADDR' => '203.0.113.7'])->register(['phone' => '0910000020'])->assertStatus(202);
     }
@@ -142,6 +148,7 @@ class VerificationCodesTest extends TestCase
         Redis::clearResolvedInstances();
 
         $this->register()->assertStatus(503)->assertJsonPath('error.code', 'unavailable');
+        $this->assertThrows(fn () => $this->codes()->issue('some_purpose', 'sms', self::PHONE), fn (ApiError $e) => $e->errorCode === 'unavailable');
         $this->assertSame([], $this->sender->codes);
         $this->assertSame(0, $this->owner()->table('verification_codes')->count());
     }
@@ -163,6 +170,137 @@ class VerificationCodesTest extends TestCase
 
         $this->assertSame([$kept], $this->owner()->table('verification_codes')->pluck('id')->all());
         $this->artisan('schedule:list')->expectsOutputToContain('verification-codes:purge');
+    }
+
+    /** Otherwise anyone could use up the sends that the owner of a phone needs for recovery. */
+    public function test_each_purpose_has_its_own_sends(): void
+    {
+        foreach (range(1, 3) as $i) {
+            $this->codes()->issue('registration', 'sms', self::PHONE);
+        }
+
+        $this->codes()->issue('recovery', 'sms', self::PHONE);
+        $this->assertCount(4, $this->sender->codes);
+    }
+
+    public function test_requests_a_minute_per_client(): void
+    {
+        $this->assertSame(30, config('medova.limits.auth_requests_per_client_per_minute'));
+        config(['medova.limits.auth_requests_per_client_per_minute' => 4]);
+
+        // A probed username, a delivery that failed and invalid input all count.
+        $this->patient();
+        $this->register()->assertJsonPath('error.code', 'username_taken');
+        $this->sender->down = true;
+        $this->register(['username' => 'other_user', 'phone' => '0910000002'])->assertStatus(503);
+
+        $this->register([])->assertStatus(429)->assertJsonPath('error.code', 'too_many_requests')->assertHeader('Retry-After');
+        $this->verify('x', '1')->assertStatus(429);
+        $this->getJson('/api/v1/health')->assertOk();
+        $this->withServerVariables(['REMOTE_ADDR' => '203.0.113.7'])->verify('x', '1')->assertStatus(422);
+    }
+
+    public function test_a_reserved_challenge_sends_nothing_and_no_code_fits_it(): void
+    {
+        $id = $this->codes()->reserve('recovery', 'sms', self::PHONE);
+
+        $this->assertSame([[], []], [$this->sender->codes, $this->sender->notices]);
+        $this->assertNull($this->owner()->table('verification_codes')->sole()->code_hash);
+        $this->assertInvalid($id, 'recovery', '123456');
+        $this->assertSame(1, $this->owner()->table('verification_codes')->value('attempts'));
+
+        // It counts as a send, whether or not the login exists.
+        $this->codes()->reserve('recovery', 'sms', self::PHONE);
+        $this->codes()->reserve('recovery', 'sms', self::PHONE);
+        $this->assertThrows(fn () => $this->codes()->reserve('recovery', 'sms', self::PHONE), TooManyRequestsHttpException::class);
+    }
+
+    public function test_a_reserved_challenge_can_get_its_code_later(): void
+    {
+        $id = $this->codes()->reserve('recovery', 'sms', self::PHONE);
+
+        // A job may run again after a failure; the newest code is the right one.
+        $this->sender->down = true;
+        $this->assertThrows(fn () => $this->codes()->fulfil($id, 'recovery', 'sms', self::PHONE, ['a' => 1]), fn (ApiError $e) => $e->errorCode === 'delivery_failed');
+        $this->sender->down = false;
+        $this->assertTrue($this->codes()->fulfil($id, 'recovery', 'sms', self::PHONE, ['a' => 1]));
+
+        $this->assertSame(['a' => 1], $this->codes()->consume($id, 'recovery', $this->sender->lastCode()));
+        $this->assertFalse($this->codes()->fulfil($id, 'recovery', 'sms', self::PHONE));
+        $this->assertCount(1, $this->sender->codes);
+    }
+
+    public function test_only_the_reserved_destination_and_purpose_can_be_fulfilled(): void
+    {
+        $id = $this->codes()->reserve('recovery', 'sms', self::PHONE);
+
+        $this->assertFalse($this->codes()->fulfil($id, 'recovery', 'sms', '+218910000002'));
+        $this->assertFalse($this->codes()->fulfil($id, 'registration', 'sms', self::PHONE));
+        for ($i = 0; $i < 5; $i++) {
+            $this->assertInvalid($id, 'recovery', '123456');
+        }
+        $this->assertFalse($this->codes()->fulfil($id, 'recovery', 'sms', self::PHONE));
+        $this->assertSame([], $this->sender->codes);
+    }
+
+    public function test_no_code_fits_the_challenge_of_a_taken_contact(): void
+    {
+        $this->patient();
+        $id = $this->challenge(['username' => 'other_user']);
+
+        $this->assertNull($this->owner()->table('verification_codes')->sole()->code_hash);
+        $this->verify($id, $this->sender->lastCode())->assertStatus(422)->assertJsonPath('error.code', 'invalid_code');
+    }
+
+    public function test_an_invitation_lives_48_hours_and_everything_else_10_minutes(): void
+    {
+        foreach (['registration' => 600, 'recovery' => 600, 'invitation' => 172800] as $purpose => $seconds) {
+            $id = $this->codes()->issue($purpose, 'sms', self::PHONE);
+            $this->assertEqualsWithDelta($seconds, $this->owner()->scalar('select extract(epoch from expires_at - uuid_extract_timestamp(id)) from verification_codes where id = ?', [$id]), 1);
+        }
+    }
+
+    public function test_a_new_invitation_replaces_the_earlier_one_once_it_is_sent(): void
+    {
+        $first = $this->codes()->issue('invitation', 'sms', self::PHONE, ['n' => 1]);
+        $firstCode = $this->sender->lastCode();
+        $other = $this->codes()->issue('invitation', 'sms', '+218910000002', ['n' => 2]);
+        $otherCode = $this->sender->lastCode();
+
+        $this->sender->down = true;
+        $this->assertThrows(fn () => $this->codes()->issue('invitation', 'sms', self::PHONE), ApiError::class);
+        $this->assertSame(2, $this->owner()->table('verification_codes')->count());
+
+        $this->sender->down = false;
+        $second = $this->codes()->issue('invitation', 'sms', self::PHONE, ['n' => 3]);
+        $this->assertInvalid($first, 'invitation', $firstCode);
+        $this->assertSame(['n' => 3], $this->codes()->consume($second, 'invitation', $this->sender->lastCode()));
+        $this->assertSame(['n' => 2], $this->codes()->consume($other, 'invitation', $otherCode));
+    }
+
+    /** Anyone can start these for someone else's phone, so a new one must not cancel the owner's code. */
+    #[TestWith(['registration'])]
+    #[TestWith(['recovery'])]
+    public function test_a_new_public_challenge_leaves_the_earlier_one_valid(string $purpose): void
+    {
+        $id = $this->codes()->issue($purpose, 'sms', self::PHONE, ['n' => 1]);
+        $code = $this->sender->lastCode();
+        $this->codes()->issue($purpose, 'sms', self::PHONE);
+
+        $this->assertSame(['n' => 1], $this->codes()->consume($id, $purpose, $code));
+    }
+
+    public function test_the_code_hash_depends_on_the_key(): void
+    {
+        $id = $this->codes()->issue('some_purpose', 'sms', self::PHONE);
+        $code = $this->sender->lastCode();
+        $key = app('encrypter');
+
+        Crypt::swap(new Encrypter(random_bytes(32), 'AES-256-CBC'));
+        $this->assertInvalid($id, 'some_purpose', $code);
+
+        Crypt::swap($key);
+        $this->assertSame([], $this->codes()->consume($id, 'some_purpose', $code));
     }
 
     private function codes(): VerificationCodes

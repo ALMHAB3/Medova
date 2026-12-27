@@ -18,9 +18,9 @@ return new class extends Migration
                 phone_verified_at timestamptz,
                 email text check (email = lower(email) and char_length(email) <= 254),
                 email_verified_at timestamptz,
-                password text,
+                password text check (password like '$argon2id$%'),
                 created_at timestamptz not null default now(),
-                check (kind = 'staff' or (username is not null and password is not null)),
+                check (kind = 'staff' or (username is not null and password is not null and (phone_verified_at is not null or email_verified_at is not null))),
                 check (email is not null or email_verified_at is null)
             );
 
@@ -33,13 +33,14 @@ return new class extends Migration
             grant insert (id, kind, username, phone, phone_verified_at, email, email_verified_at, password) on app.users to medova_app;
 
             -- user_id is null for a person without an account of their own, such as a child.
+            -- 50 letters, with up to three marks each and single separators, need less than 250 characters.
             create table app.patients (
                 id uuid primary key default uuidv7(),
                 user_id uuid unique references app.users (id),
                 file_number text not null unique check (file_number ~ '^MDV-[0-9]{10}$'),
-                first_name text not null check (char_length(first_name) between 2 and 50),
-                father_name text not null check (char_length(father_name) between 2 and 50),
-                family_name text not null check (char_length(family_name) between 2 and 50),
+                first_name text not null check (char_length(first_name) between 2 and 250 and first_name !~ '^[[:space:]\u00A0]*$'),
+                father_name text not null check (char_length(father_name) between 2 and 250 and father_name !~ '^[[:space:]\u00A0]*$'),
+                family_name text not null check (char_length(family_name) between 2 and 250 and family_name !~ '^[[:space:]\u00A0]*$'),
                 birth_date date not null,
                 sex text not null check (sex in ('male', 'female')),
                 created_at timestamptz not null default now()
@@ -76,18 +77,20 @@ return new class extends Migration
             grant select, insert, update (last_used_at) on app.personal_access_tokens to medova_app;
 
             -- Someone with a challenge is nobody yet, so no policy could say whose row it is. The application gets no
-            -- access to the table at all, only to the four functions below. They reach one row by its id, and none
-            -- of them lists rows. The payload is encrypted, and the destination and code are keyed hashes.
+            -- access to the table at all, only to the functions below. They reach one row by its id, and none
+            -- of them lists rows. The payload is encrypted, and the destination and code are keyed hashes. Without
+            -- a code_hash no code fits.
             create table app.verification_codes (
                 id uuid primary key default uuidv7(),
                 purpose text not null check (purpose ~ '^[a-z][a-z0-9_]{2,63}$'),
                 destination_hash text not null check (destination_hash ~ '^[0-9a-f]{64}$'),
-                code_hash text not null check (code_hash ~ '^[0-9a-f]{64}$'),
+                code_hash text check (code_hash ~ '^[0-9a-f]{64}$'),
                 payload text,
                 attempts smallint not null default 0 check (attempts between 0 and 5),
                 expires_at timestamptz not null,
                 check ((attempts = 5) = (payload is null))
             );
+            create index verification_codes_destination on app.verification_codes (destination_hash);
             create index verification_codes_expiry on app.verification_codes (expires_at);
 
             alter table app.verification_codes enable row level security;
@@ -95,12 +98,32 @@ return new class extends Migration
             -- The owner, because the functions run as it and row security is forced on it too.
             create policy verification_codes_functions on app.verification_codes to current_user using (true) with check (true);
 
+            -- The lifetime is decided here, so that the application cannot ask for a longer one.
             create or replace function app.issue_verification_code(p_purpose text, p_destination_hash text, p_code_hash text, p_payload text) returns uuid
                 language sql security definer set search_path = pg_catalog, app, pg_temp
                 as $$
                     insert into app.verification_codes (purpose, destination_hash, code_hash, payload, expires_at)
-                    values (p_purpose, p_destination_hash, p_code_hash, p_payload, now() + interval '10 minutes')
+                    values (p_purpose, p_destination_hash, p_code_hash, p_payload,
+                        now() + case p_purpose when 'invitation' then interval '48 hours' else interval '10 minutes' end)
                     returning id
+                $$;
+
+            -- Gives a challenge that is still open its code, or a new one. The destination stays the one it was made for.
+            create or replace function app.fulfil_verification_code(p_id uuid, p_purpose text, p_destination_hash text, p_code_hash text, p_payload text) returns boolean
+                language sql security definer set search_path = pg_catalog, app, pg_temp
+                as $$
+                    update app.verification_codes set code_hash = p_code_hash, payload = p_payload
+                    where id = p_id and purpose = p_purpose and destination_hash = p_destination_hash and attempts < 5 and expires_at > now()
+                    returning true
+                $$;
+
+            -- Older ones only, so that two sent at the same moment cannot remove each other.
+            create or replace function app.replace_earlier_invitations(p_id uuid) returns void
+                language sql security definer set search_path = pg_catalog, app, pg_temp
+                as $$
+                    delete from app.verification_codes earlier using app.verification_codes new
+                    where new.id = p_id and new.purpose = 'invitation' and earlier.purpose = 'invitation'
+                        and earlier.destination_hash = new.destination_hash and earlier.id < new.id
                 $$;
 
             -- Counts a try and returns what is needed to check it, or nothing when no try is left. The caller must
@@ -125,9 +148,11 @@ return new class extends Migration
                     select count(*) from gone
                 $$;
 
-            revoke execute on function app.issue_verification_code(text, text, text, text), app.try_verification_code(uuid, text),
+            revoke execute on function app.issue_verification_code(text, text, text, text), app.fulfil_verification_code(uuid, text, text, text, text),
+                app.replace_earlier_invitations(uuid), app.try_verification_code(uuid, text),
                 app.remove_verification_code(uuid), app.purge_verification_codes() from public;
-            grant execute on function app.issue_verification_code(text, text, text, text), app.try_verification_code(uuid, text),
+            grant execute on function app.issue_verification_code(text, text, text, text), app.fulfil_verification_code(uuid, text, text, text, text),
+                app.replace_earlier_invitations(uuid), app.try_verification_code(uuid, text),
                 app.remove_verification_code(uuid), app.purge_verification_codes() to medova_app;
             SQL);
     }
@@ -135,7 +160,8 @@ return new class extends Migration
     public function down(): void
     {
         DB::unprepared(<<<'SQL'
-            drop function app.issue_verification_code(text, text, text, text), app.try_verification_code(uuid, text),
+            drop function app.issue_verification_code(text, text, text, text), app.fulfil_verification_code(uuid, text, text, text, text),
+                app.replace_earlier_invitations(uuid), app.try_verification_code(uuid, text),
                 app.remove_verification_code(uuid), app.purge_verification_codes();
             drop table app.verification_codes, app.personal_access_tokens, app.patients, app.users;
             SQL);

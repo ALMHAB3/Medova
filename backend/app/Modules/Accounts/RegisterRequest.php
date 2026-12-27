@@ -8,19 +8,16 @@ use App\Modules\Shared\PhoneNumber;
 use Carbon\CarbonImmutable;
 use Closure;
 use Illuminate\Foundation\Http\FormRequest;
-use Normalizer;
 
 final class RegisterRequest extends FormRequest
 {
-    private const NAME = ['bail', 'required', 'string', 'between:2,50', "regex:/^(?:\p{L}\p{M}*+)++(?:[ '’-](?:\p{L}\p{M}*+)++)*$/Du"];
-
     /** Laravel has already trimmed everything but the password. */
     protected function prepareForValidation(): void
     {
         $clean = [
-            'first_name' => $this->nfc(...),
-            'father_name' => $this->nfc(...),
-            'family_name' => $this->nfc(...),
+            'first_name' => PersonName::normalize(...),
+            'father_name' => PersonName::normalize(...),
+            'family_name' => PersonName::normalize(...),
             'birth_date' => Digits::toAscii(...),
             'phone' => $this->phone(...),
             'username' => strtolower(...),
@@ -38,12 +35,13 @@ final class RegisterRequest extends FormRequest
     /** @return array<string, list<mixed>> */
     public function rules(): array
     {
+        $name = ['bail', 'required', 'string', new PersonName];
         $youngest = CarbonImmutable::now('Africa/Tripoli')->subYearsNoOverflow($this->minimumAge())->toDateString();
 
         return [
-            'first_name' => self::NAME,
-            'father_name' => self::NAME,
-            'family_name' => self::NAME,
+            'first_name' => $name,
+            'father_name' => $name,
+            'family_name' => $name,
             'birth_date' => ['bail', 'required', 'string', 'date_format:Y-m-d', 'after_or_equal:1900-01-01', "before_or_equal:$youngest"],
             'sex' => ['bail', 'required', 'string', 'in:male,female'],
             'phone' => ['bail', 'required', 'string', $this->validPhone(...)],
@@ -64,21 +62,12 @@ final class RegisterRequest extends FormRequest
             'birth_date.after_or_equal' => 'تاريخ الميلاد غير صحيح.',
             'email.required_if' => 'اكتب بريدك الإلكتروني ليصلك الرمز عليه.',
             'username.regex' => 'اكتب اسم المستخدم بحروف إنجليزية وأرقام، من 4 إلى 30، ويبدأ بحرف.',
-            'first_name.regex' => 'اكتب الاسم الأول بالحروف فقط.',
-            'father_name.regex' => 'اكتب اسم الأب بالحروف فقط.',
-            'family_name.regex' => 'اكتب اسم العائلة بالحروف فقط.',
         ];
     }
 
     private function minimumAge(): int
     {
         return config('medova.accounts.minimum_age');
-    }
-
-    /** One letter can be typed in two ways, for example أ, and must be stored in one. */
-    private function nfc(string $text): string
-    {
-        return Normalizer::normalize($text, Normalizer::FORM_C);
     }
 
     private function phone(string $phone): string
@@ -105,13 +94,10 @@ final class RegisterRequest extends FormRequest
         $phone = is_string($this->input('phone')) ? substr($this->input('phone'), -9) : '';
         $username = is_string($this->input('username')) ? $this->input('username') : '';
 
-        foreach ([$phone, $username] as $known) {
-            // A shorter one is invalid, and is reported by its own rule.
-            if (strlen($known) >= 4 && str_contains($password, $known)) {
-                $fail('يجب ألا تحتوي كلمة المرور على رقم هاتفك أو اسم المستخدم.');
-
-                return;
-            }
+        // The phone may be written in groups. A shorter value is invalid, and is reported by its own rule.
+        if ((strlen($phone) === 9 && str_contains(preg_replace('/[^0-9]/', '', $password), $phone))
+            || (strlen($username) >= 4 && str_contains($password, $username))) {
+            $fail('يجب ألا تحتوي كلمة المرور على رقم هاتفك أو اسم المستخدم.');
         }
     }
 }

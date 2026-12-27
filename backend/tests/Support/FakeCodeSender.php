@@ -17,15 +17,18 @@ class FakeCodeSender implements CodeSender
 
     public bool $down = false;
 
+    /** @var class-string<\Throwable> */
+    public string $failure = CodeDeliveryFailed::class;
+
     public function send(string $channel, string $to, string $code): void
     {
-        $this->deliver();
+        $this->deliver("$channel $to $code");
         $this->codes[] = [$channel, $to, $code];
     }
 
     public function notice(string $channel, string $to, string $notice): void
     {
-        $this->deliver();
+        $this->deliver("$channel $to $notice");
         $this->notices[] = [$channel, $to, $notice];
     }
 
@@ -34,13 +37,14 @@ class FakeCodeSender implements CodeSender
         return end($this->codes)[2];
     }
 
-    private function deliver(): void
+    private function deliver(string $message): void
     {
         if (DB::transactionLevel() > 0) {
             throw new LogicException('Sent inside a transaction.');
         }
         if ($this->down) {
-            throw new CodeDeliveryFailed('The provider is down.');
+            // As careless as a real provider's client: its message repeats the whole request.
+            throw new $this->failure("Could not send $message");
         }
     }
 }
