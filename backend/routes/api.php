@@ -76,12 +76,14 @@ Route::group(['accounts' => ['staff']], function () {
         });
     });
 
-    Route::prefix('/admin')->middleware('platform-role:administrator')->whereUuid(['user', 'organization'])->group(function () {
+    Route::prefix('/admin')->middleware('platform-role:administrator')->whereUuid(['user', 'organization', 'membership'])->group(function () {
         Route::get('/platform-staff', [PlatformStaffController::class, 'index']);
         Route::delete('/platform-staff/{user}/roles/{role}', [PlatformStaffController::class, 'removeRole']);
 
         Route::post('/organizations', [OrganizationController::class, 'store']);
         Route::get('/organizations/{organization}/staff', [OrganizationController::class, 'staff']);
+        Route::post('/organizations/{organization}/staff', [OrganizationController::class, 'addStaff']);
+        Route::delete('/organizations/{organization}/staff/{membership}', [OrganizationController::class, 'removeStaff']);
         Route::post('/organizations/{organization}/contracts', [OrganizationController::class, 'replaceContract']);
         Route::post('/organizations/{organization}/manager', [OrganizationController::class, 'replaceManager']);
         Route::post('/organizations/{organization}/suspend', [OrganizationController::class, 'suspend']);

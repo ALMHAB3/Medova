@@ -2,11 +2,12 @@
 
 namespace App\Modules\Organizations;
 
+use App\Modules\Accounts\Workplace;
 use App\Modules\Shared\ApiError;
 use App\Modules\Shared\Audit;
 use Illuminate\Database\Eloquent\Model;
 
-/** Inside Actor::run: the database shows institutions to administrators and finance, and only administrators change them. */
+/** Inside Actor::run: the database shows all institutions to administrators and finance, and to staff the one that they act in. Only administrators change them. */
 class Organization extends Model
 {
     /** Codes only: a text could name a person. Each is also part of an audit action. */
@@ -24,6 +25,11 @@ class Organization extends Model
     public static function lock(string $id): self
     {
         return self::query()->lockForUpdate()->findOrFail($id);
+    }
+
+    public function workplace(): Workplace
+    {
+        return new Workplace($this->id, $this->name);
     }
 
     public function suspend(string $reason): void

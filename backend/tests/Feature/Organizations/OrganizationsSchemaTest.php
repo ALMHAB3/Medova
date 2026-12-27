@@ -272,7 +272,7 @@ class OrganizationsSchemaTest extends TestCase
                 $this->owner()->statement('alter table commission_rates disable trigger check_rate');
                 $this->assertState('42501', fn () => Actor::run($person, null, fn () => DB::table('commission_rates')->insert(['contract_id' => $contract, 'service_type' => 'follow_up', 'rate_bps' => 321])), 'row-level security');
                 $this->owner()->statement('alter table commission_rates enable trigger check_rate');
-                $this->assertState('42501', fn () => Actor::run($person, $id, fn () => DB::table('staff_memberships')->insert(['organization_id' => $id, 'user_id' => $people['support'], 'role' => 'manager'])));
+                $this->assertState('42501', fn () => Actor::run($person, $id, fn () => DB::table('staff_memberships')->insert(['organization_id' => $id, 'user_id' => $people['support'], 'role' => 'manager', 'full_name' => 'xx'])));
             }
         }
     }
@@ -325,7 +325,7 @@ class OrganizationsSchemaTest extends TestCase
     {
         $id = $db->scalar('select uuidv7()');
         $db->table('users')->insert(['id' => $id, 'kind' => 'staff', 'phone' => sprintf('+2189%08d', random_int(0, 99_999_999))]);
-        $db->table('staff_memberships')->insert(['organization_id' => $organization, 'user_id' => $id, 'role' => 'manager']);
+        $db->table('staff_memberships')->insert(['organization_id' => $organization, 'user_id' => $id, 'role' => 'manager', 'full_name' => 'xx']);
     }
 
     /** Every statement succeeds, and only the end of the transaction does not. */

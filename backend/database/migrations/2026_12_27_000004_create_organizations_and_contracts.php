@@ -273,7 +273,7 @@ return new class extends Migration
             create policy organizations_finance on app.organizations for select to medova_app using ((select app.has_platform_role('finance')));
             create policy institution_contracts_finance on app.institution_contracts for select to medova_app using ((select app.has_platform_role('finance')));
             create policy commission_rates_finance on app.commission_rates for select to medova_app using ((select app.has_platform_role('finance')));
-            create policy staff_memberships_finance on app.staff_memberships for select to medova_app using ((select app.has_platform_role('finance')));
+            create policy staff_memberships_finance on app.staff_memberships for select to medova_app using (role = 'manager' and (select app.has_platform_role('finance')));
 
             grant select, insert (name, type, city), update (status, suspension_reason) on app.organizations to medova_app;
             grant select, insert (organization_id, reference, signed_on, starts_on, ends_on), update (ends_on, voided_at) on app.institution_contracts to medova_app;

@@ -22,9 +22,9 @@ final class Delivery
         $this->try($channel, fn () => $this->sender->notice($channel, $to, $notice, $account, $organization));
     }
 
-    public function invitation(string $phone, string $token): void
+    public function invitation(string $phone, string $token, ?string $organization): void
     {
-        $this->try('sms', fn () => $this->sender->invitation($phone, $token));
+        $this->try('sms', fn () => $this->sender->invitation($phone, $token, $organization));
     }
 
     private function try(string $channel, Closure $send): void

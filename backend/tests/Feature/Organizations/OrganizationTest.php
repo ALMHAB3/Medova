@@ -77,7 +77,7 @@ class OrganizationTest extends TestCase
 
         foreach (Route::getRoutes() as $route) {
             if (str_contains($route->uri(), 'admin/organizations')) {
-                $this->assertContains($route->methods() === ['POST'] || str_ends_with($route->uri(), 'staff') ? 'platform-role:administrator' : 'platform-role:administrator,finance', $route->gatherMiddleware(), $route->uri());
+                $this->assertContains($route->methods() !== ['GET', 'HEAD'] || str_ends_with($route->uri(), 'staff') ? 'platform-role:administrator' : 'platform-role:administrator,finance', $route->gatherMiddleware(), $route->uri());
             }
         }
     }
@@ -223,6 +223,8 @@ class OrganizationTest extends TestCase
             'city' => [['city' => str_repeat('م', 61)], 'city'],
             'phone' => [['manager_phone' => '0212345678'], 'manager_phone'],
             'no phone' => [['manager_phone' => null], 'manager_phone'],
+            'no name of the manager' => [['manager_name' => null], 'manager_name'],
+            'digits in the name of the manager' => [['manager_name' => 'سالم 2'], 'manager_name'],
             'no contract' => [['contract' => null], 'contract'],
             'no reference' => [['contract' => ['reference' => null]], 'contract.reference'],
             'invisible sign' => [['contract' => ['reference' => "T\x01"]], 'contract.reference'],
@@ -404,7 +406,7 @@ class OrganizationTest extends TestCase
         [$admin, $token] = $this->administrator();
         $id = $this->addOrganization($token)->json('id');
         $old = $this->sender->lastInvitation();
-        $replace = fn (string $phone) => $this->as($token)->postJson(self::URL."/$id/manager", ['phone' => $phone]);
+        $replace = fn (string $phone) => $this->as($token)->postJson(self::URL."/$id/manager", ['phone' => $phone, 'manager_name' => 'مدير آخر']);
 
         $replace('092 000 0011')->assertStatus(422)->assertJsonPath('error.code', 'already_manager');
         $replace('0212345678')->assertStatus(422)->assertJsonPath('error.code', 'validation_failed');
@@ -416,7 +418,7 @@ class OrganizationTest extends TestCase
         $this->acceptInvitation()->assertNoContent();
         $this->assertSame([false, true], $this->owner()->table('staff_memberships')->orderBy('id')->pluck('ended_at')->map(fn ($at) => $at === null)->all());
         $this->assertContains(['allowed', 'organization_manager_replaced', $admin, $id], $this->audit('organization%'));
-        $this->as($token)->postJson(self::URL.'/'.Str::uuid7().'/manager', ['phone' => '0920000012'])->assertStatus(404);
+        $this->as($token)->postJson(self::URL.'/'.Str::uuid7().'/manager', ['phone' => '0920000012', 'manager_name' => 'مدير آخر'])->assertStatus(404);
     }
 
     /** The queue was slow: whoever lost the work meanwhile is not invited. */
@@ -425,7 +427,7 @@ class OrganizationTest extends TestCase
         [, $token] = $this->administrator();
         $this->useRedisQueue();
         $id = $this->addOrganization($token)->json('id');
-        $this->as($token)->postJson(self::URL."/$id/manager", ['phone' => '0920000012'])->assertOk();
+        $this->as($token)->postJson(self::URL."/$id/manager", ['phone' => '0920000012', 'manager_name' => 'مدير آخر'])->assertOk();
 
         $this->runQueue();
 
@@ -441,7 +443,7 @@ class OrganizationTest extends TestCase
 
         $this->parallel([
             fn () => Actor::run($admin, null, function () use ($id) {
-                Manager::replace(Organization::lock($id), '0920000012');
+                Manager::replace(Organization::lock($id), '0920000012', 'مدير آخر');
                 usleep(600_000);
             }),
             function () use ($old, $admin) {
@@ -460,7 +462,7 @@ class OrganizationTest extends TestCase
         $id = $this->addOrganization($token)->json('id');
         $this->takeNotices();
 
-        $this->as($token)->postJson(self::URL."/$id/manager", ['phone' => '0920000012'])->assertOk();
+        $this->as($token)->postJson(self::URL."/$id/manager", ['phone' => '0920000012', 'manager_name' => 'مدير آخر'])->assertOk();
 
         $this->assertSame([['sms', self::MANAGER, 'manager_role_ended']], $this->takeNotices());
     }
@@ -476,8 +478,8 @@ class OrganizationTest extends TestCase
             $this->as($token)->postJson(self::URL."/$id/invitation")->assertNoContent();
         }
         // Replaced and appointed again: the earlier invitation ended meanwhile.
-        $this->as($token)->postJson(self::URL."/$id/manager", ['phone' => '0920000012'])->assertOk();
-        $this->as($token)->postJson(self::URL."/$id/manager", ['phone' => self::MANAGER])->assertOk();
+        $this->as($token)->postJson(self::URL."/$id/manager", ['phone' => '0920000012', 'manager_name' => 'مدير آخر'])->assertOk();
+        $this->as($token)->postJson(self::URL."/$id/manager", ['phone' => self::MANAGER, 'manager_name' => 'مدير آخر'])->assertOk();
 
         $this->runQueue();
         $this->assertCount(3, $this->sender->invitations);
@@ -517,7 +519,7 @@ class OrganizationTest extends TestCase
         [, $token] = $this->administrator();
         $id = $this->addOrganization($token)->json('id');
         $this->addOrganization($token, ['name' => 'عيادة أخرى'])->assertStatus(201);
-        $this->as($token)->postJson(self::URL."/$id/manager", ['phone' => '0920000012'])->assertOk();
+        $this->as($token)->postJson(self::URL."/$id/manager", ['phone' => '0920000012', 'manager_name' => 'مدير آخر'])->assertOk();
 
         $this->acceptInvitation(array_column($this->sender->invitations, 1)[1])->assertNoContent();
     }
@@ -539,7 +541,7 @@ class OrganizationTest extends TestCase
         [, $token] = $this->administrator();
         $id = $this->addOrganization($token)->json('id');
 
-        $results = $this->parallel(array_map(fn (string $phone) => fn () => $this->as($token)->postJson(self::URL."/$id/manager", ['phone' => $phone])->status(), ['0920000012', '0920000013']));
+        $results = $this->parallel(array_map(fn (string $phone) => fn () => $this->as($token)->postJson(self::URL."/$id/manager", ['phone' => $phone, 'manager_name' => 'مدير آخر'])->status(), ['0920000012', '0920000013']));
 
         $this->assertSame([200, 200], $results);
         $this->assertSame([3, 1], [$this->owner()->table('staff_memberships')->count(), $this->owner()->table('staff_memberships')->whereNull('ended_at')->count()]);

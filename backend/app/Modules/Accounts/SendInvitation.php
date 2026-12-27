@@ -9,7 +9,7 @@ use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Symfony\Component\HttpKernel\Exception\TooManyRequestsHttpException;
 
-/** Holds ids and the name of an institution only, never a token: each try makes a new one. If the job is lost, the invitation can be sent again by hand. */
+/** Holds ids and an institution only, never a token: each try makes a new one. If the job is lost, the invitation can be sent again by hand. */
 final class SendInvitation implements ShouldQueue
 {
     use Queueable;
@@ -19,7 +19,7 @@ final class SendInvitation implements ShouldQueue
     /** @var list<int> */
     public array $backoff = [60, 300, 900];
 
-    public function __construct(private readonly string $userId, private readonly ?string $by, private readonly ?string $addedTo = null) {}
+    public function __construct(private readonly string $userId, private readonly ?string $by, private readonly ?Workplace $workplace = null, private readonly bool $added = false) {}
 
     public function handle(Invitations $invitations): void
     {
@@ -29,14 +29,14 @@ final class SendInvitation implements ShouldQueue
         }
         $user = User::query()->findOrFail($this->userId);
 
-        if ($this->addedTo !== null && $user->isActive()) {
-            Actor::run($this->by, null, fn () => AccountNotices::securityChanged($user, 'staff_added', $this->addedTo));
+        if ($this->added && $user->isActive()) {
+            Actor::run($this->by, $this->workplace->id, fn () => AccountNotices::aboutWork($user, 'staff_added', $this->workplace));
 
             return;
         }
 
         try {
-            $invitations->send($user, $this->by);
+            $invitations->send($user, $this->by, $this->workplace);
         } catch (TooManyRequestsHttpException $e) {
             // An earlier invitation may have ended since, with the work it was for, so this one waits until it may be sent.
             $this->attempts() < $this->tries ? $this->release($e->getHeaders()['Retry-After']) : $this->fail($e);

@@ -2,16 +2,12 @@
 
 namespace App\Modules\Organizations;
 
-use App\Modules\Accounts\AccountNotices;
-use App\Modules\Accounts\Contact;
 use App\Modules\Accounts\Invitations;
-use App\Modules\Accounts\PersonName;
 use App\Modules\Accounts\User;
 use App\Modules\Shared\Actor;
 use App\Modules\Shared\ApiError;
 use App\Modules\Shared\Audit;
 use App\Modules\Shared\Page;
-use App\Modules\Shared\PlainText;
 use App\Modules\Shared\RateLimit;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
@@ -31,28 +27,22 @@ final class StaffController
     }
 
     /**
-     * The answer is the same for someone with an account, someone invited elsewhere and someone new, and so is the work in
-     * this request: only the queued job finds out whether to send a notice or an invitation.
+     * The answer is the same for someone with an account, someone invited elsewhere and someone new. So is the work in this
+     * request, but for the row of someone new, which tells only that nobody has invited this phone yet: the queued job finds
+     * out whether to send a notice or an invitation.
      */
     public function store(Request $request): JsonResponse
     {
         $organization = Organization::query()->findOrFail(Actor::organizationId());
-        PlainText::normalizeInput($request, 'full_name');
-        $data = $request->validate([
-            'phone' => ['bail', 'required', ...Contact::rules('sms')],
-            'full_name' => PersonName::fullRules(),
-            'role' => ['bail', 'required', 'string', Rule::in(StaffMembership::ROLES_BY_TYPE[$organization->type])],
-            'branch_id' => ['bail', 'nullable', 'string', 'uuid', Rule::exists('branches', 'id')->where('organization_id', $organization->id)],
-        ]);
+        $data = Staff::validated($request, $organization, ['branch_id' => ['bail', 'nullable', 'string', 'uuid', Rule::exists('branches', 'id')->where('organization_id', $organization->id)]]);
         $this->limit($request->user(), $organization->id);
         $person = Invitations::invite($data['phone'], null);
-        $this->refuseOwn($request->user(), $person->id);
 
-        $membership = StaffMembership::add($organization->id, $person, $data['role'], $data['full_name'], $data['branch_id'] ?? null);
-        Audit::allowed('staff_added', null, 'staff_membership', $membership->id);
-        Invitations::sendAfterCommit($person, $organization->name);
+        if ($person->id === $request->user()->id) {
+            throw new ApiError('own_membership', 'لا يمكنك إضافة دور لنفسك. اطلب ذلك من إدارة مدوفا.', 422);
+        }
 
-        return response()->json($membership->shown($person), 201);
+        return response()->json(Staff::add($organization, $person, $data)->shown($person), 201);
     }
 
     /** One answer, also if there is nothing to accept any more. */
@@ -61,23 +51,20 @@ final class StaffController
         $membership = StaffMembership::active(Actor::organizationId())->findOrFail($membership);
         $this->limit($request->user(), $membership->organization_id);
         Audit::allowed('staff_invitation_requested', null, 'staff_membership', $membership->id);
-        Invitations::sendAfterCommit(User::staff([$membership->user_id])->sole());
+        Invitations::sendAfterCommit(User::staff([$membership->user_id])->sole(), Organization::query()->findOrFail($membership->organization_id)->workplace());
 
         return response()->noContent(202);
     }
 
-    /** Ends one role from the next request on. The person's account, sessions and other institutions are not touched. */
+    /** The own ones too, but that of the manager. */
     public function destroy(Request $request, string $membership): Response
     {
         $membership = StaffMembership::active(Actor::organizationId())->findOrFail($membership);
-        $this->refuseOwn($request->user(), $membership->user_id);
-        abort_unless($membership->end(), 404);
-        Audit::allowed('staff_removed', null, 'staff_membership', $membership->id);
-        $person = User::staff([$membership->user_id])->sole();
 
-        if ($person->isActive()) { // Otherwise there was only an invitation.
-            AccountNotices::securityChanged($person, 'staff_role_ended', Organization::query()->findOrFail($membership->organization_id)->name);
+        if ($membership->role === 'manager') {
+            throw new ApiError('own_membership', 'لا يمكنك إنهاء دورك مديرًا بنفسك. اطلب ذلك من إدارة مدوفا.', 422);
         }
+        Staff::remove($membership, $request->user()->id);
 
         return response()->noContent();
     }
@@ -89,12 +76,5 @@ final class StaffController
             ['staff-invitations', $inviter->id, config('medova.limits.staff_invitations_per_inviter_per_hour'), 3600],
             ['organization-invitations', $organizationId, config('medova.limits.staff_invitations_per_organization_per_hour'), 3600],
         ]);
-    }
-
-    private function refuseOwn(User $manager, string $personId): void
-    {
-        if ($personId === $manager->id) {
-            throw new ApiError('own_membership', 'لا يمكنك تغيير دورك بنفسك. اطلب ذلك من إدارة مدوفا.', 422);
-        }
     }
 }

@@ -11,6 +11,7 @@ use Illuminate\Support\Facades\Route;
 use Illuminate\Support\Str;
 use Tests\Support\Actors;
 use Tests\Support\CommitsData;
+use Tests\Support\InstitutionTables;
 use Tests\Support\RegistersPatients;
 use Tests\Support\RunsInParallel;
 use Tests\Support\SignedIn;
@@ -20,7 +21,7 @@ use Tests\TestCase;
 /** The wall between institutions, over HTTP and in the database by itself. */
 class IsolationTest extends TestCase
 {
-    use CommitsData, RegistersPatients, RunsInParallel, SignsIn;
+    use CommitsData, InstitutionTables, RegistersPatients, RunsInParallel, SignsIn;
 
     private const URL = '/api/v1/organization';
 
@@ -77,14 +78,7 @@ class IsolationTest extends TestCase
         $people['finance who works in A'] = Actors::member($a, 'reception', Actors::finance()->id);
 
         $fixtures = $this->fixtures();
-        $tables = array_column($this->owner()->select(<<<'SQL'
-            with recursive own as (
-                select attrelid as id from pg_attribute join pg_class on pg_class.oid = attrelid
-                    where relnamespace = 'app'::regnamespace and relkind in ('r', 'p') and attname = 'organization_id' and not attisdropped
-                union select 'app.organizations'::regclass
-                union select conrelid from pg_constraint join own on confrelid = own.id where contype = 'f'
-            ) select relname from own join pg_class on pg_class.oid = own.id order by 1
-            SQL), 'relname');
+        $tables = $this->institutionTables();
         $this->assertContains('staff_memberships', $tables);
 
         foreach ($tables as $table) {
@@ -103,6 +97,88 @@ class IsolationTest extends TestCase
             $this->assertSame(0, $this->visible($people['doctor of A'], $b, $table, $foreign), "The setting alone shows rows of B in $table.");
             $this->assertSame(0, $this->visible(null, $b, $table, $foreign), "The setting alone shows rows of B in $table to nobody.");
         }
+    }
+
+    /** By SQL that names another institution, or forgets every condition. Nothing is kept, so each try finds the same rows. */
+    public function test_only_the_manager_writes_and_only_in_the_own_institution(): void
+    {
+        [$a, $b] = [Actors::organization(), Actors::organization()];
+        $people = [];
+        foreach (self::ROLES as $role) {
+            $people[$role] = Actors::{$role}($a)->id;
+            Actors::member($b, 'reception', $people[$role]); // So that a role in one could pass for the other.
+        }
+        foreach ([$a, $b] as $organization) {
+            $this->owner()->table('branches')->insert(['organization_id' => $organization, 'name' => 'فرع الاختبار']);
+        }
+        $someone = Actors::doctor()->id;
+        $others = $this->owner()->table('staff_memberships')->where('organization_id', $a)->where('role', '<>', 'manager')->count();
+
+        foreach ($people + ['nobody' => null] as $who => $person) {
+            foreach ([$a, $b, null] as $setting) {
+                $isManager = $who === 'manager' && $setting === $a;
+                $where = "$who, ".match ($setting) {
+                    $a => 'in A', $b => 'in B', null => 'nowhere'
+                };
+
+                foreach ([$a, $b] as $target) {
+                    $expected = $isManager && $target === $a ? 1 : '42501';
+                    $this->assertSame($expected, $this->attempt($person, $setting, fn () => (int) DB::table('branches')->insert(['organization_id' => $target, 'name' => 'فرع آخر'])), "$where adds a branch");
+                    $this->assertSame($expected, $this->attempt($person, $setting, fn () => (int) DB::table('staff_memberships')->insert(['organization_id' => $target, 'user_id' => $someone, 'role' => 'doctor', 'full_name' => 'xx'])), "$where adds staff");
+                }
+                // Without a condition no row has to be readable, so only the policy for the update decides.
+                $this->assertSame($isManager ? 1 : 0, $this->attempt($person, $setting, fn () => DB::update("update branches set name = 'xx'")), "$where renames branches");
+                $this->assertSame($isManager ? $others : 0, $this->attempt($person, $setting, fn () => DB::update('update staff_memberships set ended_at = now()')), "$where ends staff");
+            }
+        }
+    }
+
+    /** What the work returned, or the state of its error. */
+    private function attempt(?string $person, ?string $organization, \Closure $work): int|string
+    {
+        $result = null;
+
+        try {
+            Actor::run($person, $organization, function () use ($work, &$result) {
+                $result = $work();
+                throw new \RuntimeException('undo');
+            });
+        } catch (QueryException $e) {
+            return $e->getCode();
+        } catch (\RuntimeException) {
+            return $result;
+        }
+    }
+
+    public function test_only_the_manager_reads_the_memberships_of_others(): void
+    {
+        $organization = Actors::organization();
+        $ended = Actors::doctor($organization);
+        $this->owner()->table('staff_memberships')->where('user_id', $ended->id)->update(['ended_at' => now()]);
+
+        foreach (array_slice(self::ROLES, 1) as $role) {
+            $person = Actors::{$role}($organization);
+            $this->assertSame([$person->id], Actor::run($person->id, $organization, fn () => DB::table('staff_memberships')->pluck('user_id')->all()));
+        }
+        $this->assertSame(0, Actor::run($ended->id, $organization, fn () => DB::table('staff_memberships')->count()));
+        // Finance needs the manager to talk to, and nobody else.
+        $this->assertSame(['manager'], Actor::run(Actors::finance()->id, null, fn () => DB::table('staff_memberships')->pluck('role')->all()));
+
+        $manager = Actors::manager($organization);
+        $this->as($manager)->getJson(self::URL.'/staff')->assertOk()->assertJsonCount(5, 'staff');
+        $this->as(Actors::administrator())->getJson("/api/v1/admin/organizations/$organization/staff")->assertOk()->assertJsonCount(5, 'staff');
+    }
+
+    /** Between a reset and the new password nobody works anywhere. */
+    public function test_a_role_is_void_without_a_password(): void
+    {
+        $doctor = Actors::doctor();
+        $has = fn () => Actor::run($doctor->id, $doctor->organization, fn () => DB::scalar("select app.has_organization_role(?, '{doctor}')", [$doctor->organization]));
+        $this->assertTrue($has());
+
+        $this->owner()->table('users')->where('id', $doctor->id)->update(['password' => null]);
+
+        $this->assertFalse($has());
     }
 
     /** @return array<string, \Closure(string): array<string, string>> makes a row for the institution, and tells which are its rows */

@@ -185,6 +185,7 @@ return [
         'type' => 'نوع المؤسسة',
         'city' => 'المدينة',
         'manager_phone' => 'هاتف مدير المؤسسة',
+        'manager_name' => 'اسم مدير المؤسسة',
         'confirm_duplicate' => 'تأكيد الاسم المكرر',
         'contract' => 'العقد',
         'contract.reference' => 'رقم العقد',

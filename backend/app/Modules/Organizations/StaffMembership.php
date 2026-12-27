@@ -3,7 +3,6 @@
 namespace App\Modules\Organizations;
 
 use App\Modules\Accounts\Contact;
-use App\Modules\Accounts\Invitations;
 use App\Modules\Accounts\User;
 use App\Modules\Shared\ApiError;
 use Illuminate\Database\Eloquent\Builder;
@@ -12,8 +11,9 @@ use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\UniqueConstraintViolationException;
 
 /**
- * One role of one person in one institution, inside Actor::run. The database shows the memberships of an institution to its
- * staff and to administrators, and lets its manager change all but those of a manager and the own ones.
+ * One role of one person in one institution, inside Actor::run. The database shows all to administrators, those
+ * of an institution to its manager, the own ones to others, and those of managers to finance. A manager gives roles to
+ * others, and ends all but that of a manager.
  *
  * full_name is what the institution wrote when it added the person, or what the person corrected. It is kept for each
  * institution, because whoever types a phone must not learn under which name its owner works elsewhere, or that they do.
@@ -51,35 +51,24 @@ class StaffMembership extends Model
     }
 
     /** Someone who has a role in this institution already keeps the name they have there. */
-    public static function add(string $organizationId, User $person, string $role, ?string $name = null, ?string $branchId = null): self
+    public static function add(string $organizationId, User $person, string $role, string $name, ?string $branchId = null): self
     {
-        $known = self::active($organizationId)->where('user_id', $person->id)->whereNotNull('full_name')->value('full_name');
+        $known = self::active($organizationId)->where('user_id', $person->id)->value('full_name');
 
         try {
             $id = self::query()->toBase()->insertGetId(['organization_id' => $organizationId, 'user_id' => $person->id, 'role' => $role, 'full_name' => $known ?? $name, 'branch_id' => $branchId]);
         } catch (UniqueConstraintViolationException) {
-            throw new ApiError('already_has_role', 'لهذا الشخص هذا الدور في مؤسستكم من قبل.', 422);
+            throw new ApiError('already_has_role', 'لهذا الشخص هذا الدور في المؤسسة من قبل.', 422);
         }
 
         return self::query()->findOrFail($id);
-    }
-
-    /** False if it has ended already, or is one that the actor may not end. */
-    public function end(): bool
-    {
-        if (self::query()->whereKey($this->id)->whereNull('ended_at')->update(['ended_at' => now()]) !== 1) { // The database puts its own time.
-            return false;
-        }
-        Invitations::endIfWithoutWork($this->user_id);
-
-        return true;
     }
 
     /**
      * Without the id of the person, which tells when the account was made, and without whether they have accepted: either
      * would tell a manager that the person works elsewhere.
      *
-     * @return array{id: string, full_name: ?string, phone: string, role: string, branch_id: ?string}
+     * @return array{id: string, full_name: string, phone: string, role: string, branch_id: ?string}
      */
     public function shown(User $person): array
     {

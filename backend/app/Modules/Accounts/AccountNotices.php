@@ -27,14 +27,37 @@ final class AccountNotices
      * contact hears of it too. A queued job sends after the commit, and nothing that fails here stops the action.
      *
      * @param  string  $what  a key of lang/ar/notices.php
-     * @param  ?string  $organization  the name that the text needs, if it does. Each has a limit of its own.
      */
-    public static function securityChanged(User $user, string $what, ?string $organization = null): void
+    public static function securityChanged(User $user, string $what): void
+    {
+        self::send($user, $what, null, [self::limit("$user->id:$what")]);
+    }
+
+    /**
+     * The same, for what a manager may cause. Each institution has a limit of its own, and all together have one that
+     * does not count what is about the security of the account.
+     */
+    public static function aboutWork(User $user, string $what, Workplace $workplace): void
+    {
+        self::send($user, $what, $workplace->plainName(), [
+            self::limit("$user->id:$what:$workplace->id"),
+            ['institution-notices', $user->id, config('medova.limits.institution_notices_per_account_per_hour'), 3600],
+        ]);
+    }
+
+    /** @return array{string, string, int, int} */
+    private static function limit(string $whom): array
+    {
+        return ['notices', $whom, config('medova.limits.notices_per_account_and_kind_per_hour'), 3600];
+    }
+
+    /** @param  list<array{string, string, int, int}>  $limits */
+    private static function send(User $user, string $what, ?string $organization, array $limits): void
     {
         Actor::ensureActive(); // Without a transaction to wait for, a queue that is down would fail the action.
 
         try {
-            RateLimit::take([['notices', "$user->id:$what:$organization", config('medova.limits.notices_per_account_and_kind_per_hour'), 3600]]);
+            RateLimit::take($limits);
         } catch (TooManyRequestsHttpException|ApiError) {
             return; // The owner has had enough of these to know, or the queue is down as well.
         }

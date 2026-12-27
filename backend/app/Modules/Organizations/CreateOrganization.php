@@ -17,19 +17,19 @@ final class CreateOrganization
      * @param  array{reference: string, signed_on: string, starts_on: string, ends_on: ?string}  $contract
      * @param  array<string, int>  $ratesBps  as CommissionRate::errors accepts them
      */
-    public static function handle(array $organization, array $contract, array $ratesBps, string $managerPhone, bool $confirmDuplicate = false): Organization
+    public static function handle(array $organization, array $contract, array $ratesBps, string $managerPhone, string $managerName, bool $confirmDuplicate = false): Organization
     {
         Actor::ensureActive();
 
         if (! $confirmDuplicate) {
             self::refuseDuplicate($organization['name'], $organization['city']);
         }
-        $id = DB::table('organizations')->insertGetId($organization);
-        Contract::add($id, $contract, $ratesBps);
-        Manager::appoint($id, $managerPhone);
-        Audit::allowed('organization_created', null, 'organization', $id);
+        $organization = Organization::query()->findOrFail(DB::table('organizations')->insertGetId($organization));
+        Contract::add($organization->id, $contract, $ratesBps);
+        Manager::appoint($organization, $managerPhone, $managerName);
+        Audit::allowed('organization_created', null, 'organization', $organization->id);
 
-        return Organization::query()->findOrFail($id);
+        return $organization;
     }
 
     /** Two that are added at the same moment, as by a second click, wait for each other here. */

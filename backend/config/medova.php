@@ -18,6 +18,7 @@ return [
         'password_failures_per_client_per_15_minutes' => 50, // Known devices do not count here.
         'two_factor_failures_per_account_per_15_minutes' => 5,
         'notices_per_account_and_kind_per_hour' => 5, // For each institution, if the notice names one.
+        'institution_notices_per_account_per_hour' => 10, // Over all institutions. Notices about security do not count.
         'staff_invitations_per_inviter_per_hour' => 30,
         'staff_invitations_per_organization_per_hour' => 60, // Whoever its manager is.
     ],

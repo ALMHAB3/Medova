@@ -18,11 +18,10 @@ return new class extends Migration
             create unique index branches_name on app.branches (organization_id, app.comparable_name(name));
 
             -- The name is the one under which the person works here, as this institution wrote it or the person corrected it.
-            -- What another institution wrote stays there. An administrator who appoints a manager knows only the phone.
+            -- What another institution wrote stays there.
             alter table app.staff_memberships
                 add column branch_id uuid,
-                add column full_name text check (char_length(full_name) between 2 and 120 and full_name !~ '^[[:space:]\u00A0]*$'),
-                add constraint staff_memberships_named check (role = 'manager' or full_name is not null),
+                add column full_name text not null check (char_length(full_name) between 2 and 120 and full_name !~ '^[[:space:]\u00A0]*$'),
                 add foreign key (organization_id, branch_id) references app.branches (organization_id, id);
             create unique index staff_memberships_active_role on app.staff_memberships (organization_id, user_id, role) where ended_at is null;
 
@@ -114,8 +113,9 @@ return new class extends Migration
             create policy branches_member on app.branches for select to medova_app
                 using (organization_id = (select app.current_organization_id())
                     and (select app.has_organization_role(app.current_organization_id(), '{manager,reception,doctor,laboratory,pharmacist}')));
+            -- Colleagues see each other through functions, once something needs that, and with only what it needs.
             create policy staff_memberships_member on app.staff_memberships for select to medova_app
-                using (organization_id = (select app.current_organization_id()) and ended_at is null
+                using (organization_id = (select app.current_organization_id()) and user_id = (select app.current_user_id()) and ended_at is null
                     and (select app.has_organization_role(app.current_organization_id(), '{manager,reception,doctor,laboratory,pharmacist}')));
 
             create policy branches_manager_insert on app.branches for insert to medova_app
@@ -131,13 +131,14 @@ return new class extends Migration
             create policy staff_memberships_manager on app.staff_memberships for select to medova_app
                 using (organization_id = (select app.current_organization_id())
                     and (select app.has_organization_role(app.current_organization_id(), '{manager}')));
+            -- A manager gives no role to themselves, but may end one that an administrator gave.
             create policy staff_memberships_manager_insert on app.staff_memberships for insert to medova_app
                 with check (organization_id = (select app.current_organization_id()) and role <> 'manager' and user_id <> (select app.current_user_id())
                     and (select app.has_organization_role(app.current_organization_id(), '{manager}')));
             create policy staff_memberships_manager_update on app.staff_memberships for update to medova_app
-                using (organization_id = (select app.current_organization_id()) and role <> 'manager' and user_id <> (select app.current_user_id())
+                using (organization_id = (select app.current_organization_id()) and role <> 'manager'
                     and (select app.has_organization_role(app.current_organization_id(), '{manager}')))
-                with check (organization_id = (select app.current_organization_id()) and role <> 'manager' and user_id <> (select app.current_user_id())
+                with check (organization_id = (select app.current_organization_id()) and role <> 'manager'
                     and (select app.has_organization_role(app.current_organization_id(), '{manager}')));
 
             -- What was agreed is between Medova and the manager. A void contract never came into force.
@@ -171,7 +172,7 @@ return new class extends Migration
             drop policy staff_memberships_manager_update on app.staff_memberships;
             drop trigger check_role on app.staff_memberships;
             drop index app.staff_memberships_active_role;
-            alter table app.staff_memberships drop constraint staff_memberships_named, drop column branch_id, drop column full_name;
+            alter table app.staff_memberships drop column branch_id, drop column full_name;
             drop table app.branches;
 
             create or replace function app.has_platform_role(p_role text) returns boolean

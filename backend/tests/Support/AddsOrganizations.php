@@ -25,6 +25,7 @@ trait AddsOrganizations
             'type' => 'hospital',
             'city' => 'مدينة المثال',
             'manager_phone' => '0920000011',
+            'manager_name' => 'مدير الاختبار',
             'contract' => $this->contract(),
             'rates' => ['consultation' => 321, 'laboratory' => 4567],
         ];

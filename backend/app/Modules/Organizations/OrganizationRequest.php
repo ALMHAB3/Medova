@@ -3,6 +3,7 @@
 namespace App\Modules\Organizations;
 
 use App\Modules\Accounts\Contact;
+use App\Modules\Accounts\PersonName;
 use App\Modules\Shared\PlainText;
 use Illuminate\Validation\Rule;
 
@@ -13,7 +14,7 @@ final class OrganizationRequest extends ContractRequest
     {
         parent::prepareForValidation();
 
-        PlainText::normalizeInput($this, 'name', 'city');
+        PlainText::normalizeInput($this, 'name', 'city', 'manager_name');
     }
 
     public function rules(): array
@@ -27,6 +28,7 @@ final class OrganizationRequest extends ContractRequest
             'type' => ['bail', 'required', 'string', Rule::in(array_keys(CommissionRate::SERVICES))],
             'city' => PlainText::nameRules(60),
             'manager_phone' => ['bail', 'required', ...Contact::rules('sms')],
+            'manager_name' => PersonName::fullRules(),
             'confirm_duplicate' => ['boolean:strict'],
         ] + $rules;
     }

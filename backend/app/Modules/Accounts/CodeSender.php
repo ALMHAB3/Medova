@@ -20,9 +20,11 @@ interface CodeSender
     public function notice(string $channel, string $to, string $notice, string $account, ?string $organization = null): void;
 
     /**
-     * Sends the token with which a person sets the password of a new staff account, always to a phone.
+     * Sends the token with which a person sets the password of a new staff account, always to a phone. Invitations::text gives the text.
+     *
+     * @param  ?string  $organization  the institution that invites, if one does
      *
      * @throws CodeDeliveryFailed
      */
-    public function invitation(string $phone, string $token): void;
+    public function invitation(string $phone, string $token, ?string $organization = null): void;
 }

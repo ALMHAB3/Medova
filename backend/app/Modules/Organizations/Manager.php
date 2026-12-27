@@ -18,12 +18,12 @@ final class Manager
     }
 
     /** Someone who works on the platform already keeps the account as it is and gets a notice, and others an invitation. */
-    public static function appoint(string $organizationId, string $phone): void
+    public static function appoint(Organization $organization, string $phone, string $name): void
     {
-        self::save($organizationId, Invitations::invite($phone, null));
+        self::save($organization, Invitations::invite($phone, null), $name);
     }
 
-    public static function replace(Organization $organization, string $phone): void
+    public static function replace(Organization $organization, string $phone, string $name): void
     {
         $old = self::of($organization->id);
         $new = Invitations::invite($phone, null);
@@ -36,18 +36,18 @@ final class Manager
         if ($old->isActive()) { // Otherwise there was only an invitation, which has just ended.
             AccountNotices::securityChanged($old, 'manager_role_ended');
         }
-        self::save($organization->id, $new);
+        self::save($organization, $new, $name);
         Audit::allowed('organization_manager_replaced', null, 'organization', $organization->id);
     }
 
-    private static function save(string $organizationId, User $person): void
+    private static function save(Organization $organization, User $person, string $name): void
     {
-        StaffMembership::add($organizationId, $person, 'manager');
+        StaffMembership::add($organization->id, $person, 'manager', $name);
 
         if ($person->isActive()) {
             AccountNotices::securityChanged($person, 'manager_appointed');
         } else {
-            Invitations::sendAfterCommit($person);
+            Invitations::sendAfterCommit($person, $organization->workplace());
         }
     }
 

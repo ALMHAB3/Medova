@@ -61,8 +61,9 @@ final class Invitations
      * if the person has no work any more: then there is nothing to accept.
      *
      * @param  ?string  $by  the user who invites, for the audit
+     * @param  ?Workplace  $workplace  the institution that the invitation is for, if any: for the message and the audit
      */
-    public function send(User $user, ?string $by): bool
+    public function send(User $user, ?string $by, ?Workplace $workplace = null): bool
     {
         if (DB::transactionLevel() > 0) {
             throw new LogicException('An invitation cannot be sent inside a transaction.');
@@ -75,7 +76,7 @@ final class Invitations
         $token = ReadableToken::generate(5, 4); // 100 bits.
 
         try {
-            $pending = Actor::run($by, null, function () use ($user, $token) {
+            $pending = Actor::run($by, $workplace?->id, function () use ($user, $token) {
                 if (! DB::scalar('select app.renew_invitation(?, ?)', [$user->id, self::hash($token)])) {
                     return false; // Accepted or lost the work meanwhile.
                 }
@@ -85,7 +86,7 @@ final class Invitations
             });
 
             if ($pending) {
-                $this->delivery->invitation($user->phone, $token);
+                $this->delivery->invitation($user->phone, $token, $workplace?->plainName());
             }
         } catch (\Throwable $e) {
             $giveBack();
@@ -99,12 +100,12 @@ final class Invitations
      * Inside Actor::run, for people who are invited together with other work: a queued job sends once that is saved. The
      * job also finds out whether there is anything to accept, so that the caller cannot tell.
      *
-     * @param  ?string  $addedTo  the name of an institution that has just added the person: an active one gets a notice instead
+     * @param  bool  $added  whether the workplace has just added the person: an active one gets a notice instead
      */
-    public static function sendAfterCommit(User $user, ?string $addedTo = null): void
+    public static function sendAfterCommit(User $user, Workplace $workplace, bool $added = false): void
     {
         Actor::ensureActive();
-        SendInvitation::dispatch($user->id, DB::scalar('select app.current_user_id()'), $addedTo);
+        SendInvitation::dispatch($user->id, DB::scalar('select app.current_user_id()'), $workplace, $added);
     }
 
     /**
@@ -145,16 +146,32 @@ final class Invitations
         try {
             Actor::run($userId, null, function () use ($userId, $hash, $passwordHash) {
                 // Of several at the same moment, only one ends the invitation.
-                if (User::lock($userId)->isActive() || ! DB::scalar('select app.end_invitation(?)', [$hash])) {
+                // Whoever has lost the work has nothing to accept, even if the job that ends the invitation is still to come.
+                if (User::lock($userId)->isActive() || ! DB::scalar('select app.has_work(?)', [$userId]) || ! DB::scalar('select app.end_invitation(?)', [$hash])) {
                     throw self::invalid();
                 }
 
                 User::query()->whereKey($userId)->update(['password' => $passwordHash, 'phone_verified_at' => now()]);
                 Audit::allowed('invitation_accepted');
+                self::tellWhereTheyWork(User::query()->findOrFail($userId));
             });
         } catch (UniqueConstraintViolationException) {
             throw new ApiError('contact_taken', 'هذا الرقم مؤكد في حساب عمل آخر. سجّل الدخول إليه، أو تواصل مع من دعاك.', 422);
         }
+    }
+
+    /** An invitation names only the institution that caused it, and others may have added the person without a message. */
+    private static function tellWhereTheyWork(User $user): void
+    {
+        foreach (DB::select('select distinct id, name from app.my_memberships() order by id') as $organization) {
+            AccountNotices::aboutWork($user, 'staff_added', new Workplace($organization->id, $organization->name));
+        }
+    }
+
+    /** @param  ?string  $organization  as Workplace::plainName gives it */
+    public static function text(string $token, ?string $organization): string
+    {
+        return __($organization === null ? 'invitations.platform' : 'invitations.organization', ['token' => $token, 'organization' => $organization ?? '']);
     }
 
     private static function hash(string $token): string

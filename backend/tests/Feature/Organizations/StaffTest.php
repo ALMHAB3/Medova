@@ -76,24 +76,110 @@ class StaffTest extends TestCase
     /** What happens in the request is the same too: one job, and only the worker finds out who gets what. */
     public function test_the_request_does_the_same_for_active_and_invited_people(): void
     {
+        $this->freezeTime(); // The time at which a session was last used is saved once a second.
         $manager = Actors::manager();
         $active = Actors::phone(Actors::doctor()->id);
         $this->add(Actors::manager(), ['phone' => self::NEW])->assertStatus(201);
         $this->useRedisQueue();
         $this->staffOf($manager); // The session's first use is written down.
-        $queries = [];
+        $added = $removed = $ids = [];
 
         foreach ([$active, self::NEW] as $phone) {
-            Redis::del('queues:default');
-            DB::flushQueryLog();
-            DB::enableQueryLog();
-            $this->add($manager, ['phone' => $phone])->assertStatus(201);
-            $queries[] = array_column(DB::getQueryLog(), 'query');
-            $this->assertSame(1, Redis::llen('queues:default'));
+            $added[] = $this->requestOf(function () use ($manager, $phone, &$ids) {
+                $ids[] = $this->add($manager, ['phone' => $phone])->assertStatus(201)->json('id');
+            });
             $this->assertStringNotContainsString(substr($phone, 4), Redis::lindex('queues:default', 0));
         }
+        // The other institution lets go of them, so that here the invitation ends with the role.
+        $this->owner()->table('staff_memberships')->whereNotIn('id', $ids)->where('role', '<>', 'manager')->update(['ended_at' => now()]);
+        foreach ($ids as $id) {
+            $removed[] = $this->requestOf(fn () => $this->as($manager)->deleteJson(self::URL."/staff/$id")->assertNoContent());
+        }
 
-        $this->assertSame($queries[0], $queries[1]);
+        $this->assertSame($added[0], $added[1]);
+        $this->assertSame($removed[0], $removed[1]);
+        $this->assertSame([1, 1], [$added[0][1], $removed[0][1]]);
+    }
+
+    /** @return array{list<string>, int} its queries, and how many jobs it queued */
+    private function requestOf(\Closure $request): array
+    {
+        Redis::del('queues:default');
+        DB::flushQueryLog();
+        DB::enableQueryLog();
+        $request();
+        DB::disableQueryLog();
+
+        return [array_column(DB::getQueryLog(), 'query'), Redis::llen('queues:default')];
+    }
+
+    /** The invitation itself ends in the job, but from the removal on there is nothing to accept. */
+    public function test_an_invitation_without_work_is_void_before_the_job_has_run(): void
+    {
+        $manager = Actors::manager();
+        $id = $this->add($manager)->json('id');
+        $this->useRedisQueue();
+
+        $this->as($manager)->deleteJson(self::URL."/staff/$id")->assertNoContent();
+
+        $this->accept()->assertStatus(422)->assertJsonPath('error.code', 'invalid_invitation');
+        $this->runQueue();
+        $this->assertSame(0, $this->owner()->table('staff_invitations')->count());
+        $this->assertSame([$manager->organization], $this->owner()->table('audit_logs')->where('action', 'invitation_ended')->where('actor_user_id', $manager->id)->pluck('organization_id')->all());
+        $this->assertSame([], $this->takeNotices());
+    }
+
+    public function test_an_invited_person_learns_who_added_them(): void
+    {
+        [$a, $b, $c] = array_map(fn (string $name) => Actors::manager(Actors::organization(name: $name)), ['عيادة أولى', 'عيادة ثانية', 'عيادة ثالثة']);
+        $this->add($a)->assertStatus(201);
+        $id = $this->add($b)->assertStatus(201)->json('id');
+        $this->add($b, ['role' => 'laboratory'])->assertStatus(201);
+        $this->assertSame(['عيادة أولى', 'عيادة ثانية', 'عيادة ثانية'], $this->sender->invitationOrganizations);
+        $ended = $this->add($c)->assertStatus(201)->json('id'); // No more messages now, so this one waits.
+        $this->as($c)->deleteJson(self::URL."/staff/$ended")->assertNoContent();
+
+        $this->accept()->assertNoContent();
+
+        $this->assertSame(array_fill(0, 2, ['sms', self::NEW, 'staff_added']), $this->takeNotices());
+        $this->assertSame(['عيادة أولى', 'عيادة ثانية'], $this->sender->noticeOrganizations);
+        // The entry says for which institution each was sent.
+        $this->assertSame([$a->organization, $b->organization, $b->organization], $this->owner()->table('audit_logs')->where('action', 'invitation_sent')->orderBy('occurred_at')->pluck('organization_id')->all());
+        $this->as($b)->deleteJson(self::URL."/staff/$id")->assertNoContent();
+        $this->assertCount(1, $this->takeNotices());
+    }
+
+    public function test_an_invitation_that_is_sent_again_names_the_institution(): void
+    {
+        $manager = Actors::manager(Actors::organization(name: 'عيادة evil.example'));
+        $id = $this->add($manager)->json('id');
+
+        $this->as($manager)->postJson(self::URL."/staff/$id/invitation")->assertStatus(202);
+
+        $this->assertSame(['عيادة evil example', 'عيادة evil example'], $this->sender->invitationOrganizations);
+    }
+
+    /** Institutions together may not flood a person, nor use up what tells the person that the account is in danger. */
+    public function test_notices_about_work_have_a_limit_for_the_person_over_all_institutions(): void
+    {
+        config(['medova.limits.notices_per_account_and_kind_per_hour' => 2, 'medova.limits.institution_notices_per_account_per_hour' => 3]);
+        $person = Actors::doctor();
+        [$a, $b, $c] = array_map(fn () => Actors::manager(Actors::organization(name: 'اسم واحد')), range(1, 3));
+        $phone = ['phone' => Actors::phone($person->id)];
+        $roles = ['reception', 'doctor', 'laboratory'];
+
+        foreach ($roles as $role) {
+            $this->add($a, $phone + ['role' => $role])->assertStatus(201);
+        }
+        $this->assertCount(2, $this->takeNotices()); // Of one kind from A.
+        $this->add($b, $phone)->assertStatus(201);
+        $this->assertCount(1, $this->takeNotices()); // B has a limit of its own, though it has the same name.
+        $this->add($c, $phone)->assertStatus(201);
+        $this->assertSame([], $this->takeNotices()); // But all together have one too.
+
+        $this->changePassword($person->token)->assertNoContent();
+        $this->assertSame([['sms', $phone['phone'], 'password_changed']], $this->takeNotices());
+        $this->assertSame(10, (require config_path('medova.php'))['limits']['institution_notices_per_account_per_hour']);
     }
 
     public function test_an_active_person_is_told_which_institution_added_them(): void
@@ -166,7 +252,7 @@ class StaffTest extends TestCase
         $this->add($manager, ['role' => 'doctor'])->assertStatus(201);
         $this->accept()->assertNoContent();
 
-        $this->as(Actors::administrator())->postJson("/api/v1/admin/organizations/$manager->organization/manager", ['phone' => self::NEW])->assertOk();
+        $this->as(Actors::administrator())->postJson("/api/v1/admin/organizations/$manager->organization/manager", ['phone' => self::NEW, 'manager_name' => 'مدير آخر'])->assertOk();
         $token = $this->passedLogin(self::NEW);
         $this->as($token)->getJson('/api/v1/auth/organizations')->assertJsonPath('organizations.0.full_name', 'سالم الاختبار')->assertJsonPath('organizations.0.roles.*.role', ['laboratory', 'doctor', 'manager']);
         $this->as($manager)->getJson(self::URL)->assertStatus(404);
@@ -233,7 +319,7 @@ class StaffTest extends TestCase
         $this->assertCount(2, $this->staffOf($manager));
 
         // A new manager has a counter of their own, but not the institution.
-        $this->as(Actors::administrator())->postJson("/api/v1/admin/organizations/$manager->organization/manager", ['phone' => Actors::phone(Actors::doctor()->id)])->assertOk();
+        $this->as(Actors::administrator())->postJson("/api/v1/admin/organizations/$manager->organization/manager", ['phone' => Actors::phone(Actors::doctor()->id), 'manager_name' => 'مدير آخر'])->assertOk();
         $new = Actors::manager($manager->organization);
         $this->add($new, ['phone' => '0920000023'])->assertStatus(201);
         $this->add($new, ['phone' => '0920000024'])->assertStatus(429);
@@ -303,20 +389,87 @@ class StaffTest extends TestCase
         $this->assertState('42501', fn () => Actor::run($a->id, $a->organization, fn () => DB::table('staff_memberships')->update(['full_name' => 'xx'])));
     }
 
-    /** An administrator names only the phone of a manager, who adds the name. */
-    public function test_a_manager_without_a_name_adds_it(): void
+    /** What has ended is history, under the name of its time. */
+    public function test_correcting_the_name_leaves_ended_roles_as_they_were(): void
+    {
+        $doctor = Actors::doctor();
+        Actors::member($doctor->organization, 'laboratory', $doctor->id);
+        $this->owner()->table('staff_memberships')->where('user_id', $doctor->id)->where('role', 'doctor')->update(['ended_at' => now()]);
+
+        $this->as($doctor)->patchJson('/api/v1/auth/profile', ['full_name' => 'عمر الاختبار'])->assertNoContent();
+
+        $this->assertSame(['موظف الاختبار', 'عمر الاختبار'], $this->owner()->table('staff_memberships')->where('user_id', $doctor->id)->orderBy('id')->pluck('full_name')->all());
+    }
+
+    /** In a small clinic the doctor is often the manager, who may not give a role to themselves. */
+    public function test_an_administrator_adds_any_role_to_the_manager_who_may_end_it(): void
     {
         $administrator = Actors::administrator();
-        $this->as($administrator)->postJson('/api/v1/admin/organizations', [
-            'name' => 'عيادة جديدة', 'type' => 'clinic', 'city' => 'مدينة المثال', 'manager_phone' => self::NEW,
-            'contract' => ['reference' => 'T-1', 'signed_on' => '2026-01-10', 'starts_on' => '2026-02-01'], 'rates' => ['consultation' => 321],
-        ])->assertStatus(201);
-        $this->accept()->assertNoContent();
-        $token = $this->passedLogin(self::NEW);
+        $manager = Actors::manager(Actors::organization('clinic', 'عيادة التجربة'));
 
-        $this->as($token)->getJson('/api/v1/auth/organizations')->assertJsonPath('organizations.0.full_name', null);
-        $this->as($token)->patchJson('/api/v1/auth/profile', ['full_name' => 'Test Manager'])->assertNoContent();
-        $this->as($token)->getJson('/api/v1/auth/organizations')->assertJsonPath('organizations.0.full_name', 'Test Manager');
+        $added = $this->adminAdd($administrator, $manager->organization, ['phone' => $phone = Actors::phone($manager->id)])->assertStatus(201);
+
+        $id = $added->json('id');
+        $added->assertExactJson(['id' => $id, 'full_name' => 'موظف الاختبار', 'phone' => substr($phone, 0, 6).'*****'.substr($phone, -2), 'role' => 'doctor', 'branch_id' => null, 'user_id' => $manager->id, 'accepted' => true]);
+        $this->as($manager)->getJson('/api/v1/auth/organizations')->assertJsonPath('organizations.0.roles.*.role', ['manager', 'doctor']);
+        $this->assertSame([['sms', $phone, 'staff_added']], $this->takeNotices());
+        $this->adminAdd($administrator, $manager->organization, ['phone' => $phone])->assertStatus(422)->assertJsonPath('error.code', 'already_has_role');
+
+        $this->as($manager)->deleteJson(self::URL."/staff/$id")->assertNoContent();
+        $this->as($manager)->deleteJson(self::URL.'/staff/'.$this->managerRow($manager)['id'])->assertStatus(422)->assertJsonPath('error.code', 'own_membership');
+        $this->assertSame(['manager'], array_column($this->staffOf($manager), 'role'));
+        $this->assertSame([['allowed', 'staff_added', $administrator->id, $id], ['allowed', 'staff_removed', $manager->id, $id]], $this->audit('staff%'));
+    }
+
+    public function test_an_administrator_adds_and_removes_staff(): void
+    {
+        $administrator = Actors::administrator();
+        [$a, $b] = [Actors::manager(Actors::organization('pharmacy', 'صيدلية التجربة')), Actors::manager()];
+        $this->add($b, ['full_name' => 'اسم عند الأخرى'])->assertStatus(201);
+
+        // The administrator can read all institutions, but the name that another one wrote stays there.
+        $id = $this->adminAdd($administrator, $a->organization, ['role' => 'pharmacist', 'full_name' => ' سالم  الاختبـار'])->assertStatus(201)->assertJsonPath('full_name', 'سالم الاختبار')->assertJsonPath('accepted', false)->json('id');
+        $this->assertSame('صيدلية التجربة', end($this->sender->invitationOrganizations));
+
+        $remove = fn (SignedIn $who, string $organization, string $id) => $this->as($who)->deleteJson("/api/v1/admin/organizations/$organization/staff/$id");
+        $manager = $this->managerRow($a)['id'];
+        $remove($administrator, $a->organization, $manager)->assertStatus(422)->assertJsonPath('error.code', 'manager_membership');
+        $remove($administrator, $b->organization, $id)->assertStatus(404);
+        $remove($administrator, $a->organization, (string) Str::uuid7())->assertStatus(404);
+        foreach ([Actors::support(), Actors::finance(), $a] as $other) {
+            $remove($other, $a->organization, $id)->assertStatus(404);
+            $this->adminAdd($other, $a->organization, ['role' => 'reception'])->assertStatus(404);
+        }
+        $remove($administrator, $a->organization, $id)->assertNoContent();
+        $remove($administrator, $a->organization, $id)->assertStatus(404);
+
+        $this->assertCount(1, $this->staffOf($a));
+        $this->accept()->assertNoContent(); // Still invited by the other one.
+        $this->assertSame([['allowed', 'staff_removed', $administrator->id, $id]], $this->audit('staff_removed'));
+        foreach (['role' => 'manager', 'phone' => 'x', 'full_name' => 'سالم 2'] as $field => $value) {
+            $this->adminAdd($administrator, $a->organization, [$field => $value] + ['role' => 'reception'])->assertStatus(422)->assertJsonPath('error.fields', fn (array $fields) => array_keys($fields) === [$field]);
+        }
+        $this->adminAdd($administrator, $a->organization, ['role' => 'doctor'])->assertStatus(422); // Not in a pharmacy.
+        $this->adminAdd($administrator, (string) Str::uuid7())->assertStatus(404);
+    }
+
+    public function test_the_manager_has_the_name_that_the_administrator_wrote(): void
+    {
+        $administrator = Actors::administrator();
+        $id = $this->as($administrator)->postJson('/api/v1/admin/organizations', [
+            'name' => 'عيادة جديدة', 'type' => 'clinic', 'city' => 'مدينة المثال', 'manager_phone' => self::NEW, 'manager_name' => ' سالم  الاختبـار',
+            'contract' => ['reference' => 'T-1', 'signed_on' => '2026-01-10', 'starts_on' => '2026-02-01'], 'rates' => ['consultation' => 321],
+        ])->assertStatus(201)->json('id');
+        $this->assertSame(['عيادة جديدة'], $this->sender->invitationOrganizations);
+        $this->accept()->assertNoContent();
+        $this->as($this->passedLogin(self::NEW))->getJson('/api/v1/auth/organizations')->assertJsonPath('organizations.0.full_name', 'سالم الاختبار');
+
+        $replace = fn (?string $name) => $this->as($administrator)->postJson("/api/v1/admin/organizations/$id/manager", ['phone' => '0920000022', 'manager_name' => $name]);
+        $replace(null)->assertStatus(422)->assertJsonPath('error.fields', fn (array $fields) => array_keys($fields) === ['manager_name']);
+        $replace('عمر الاختبار')->assertOk();
+        $this->assertSame('عمر الاختبار', $this->owner()->table('staff_memberships')->whereNull('ended_at')->value('full_name'));
+        $this->assertSame('عيادة جديدة', end($this->sender->invitationOrganizations));
+        $this->assertSame([$id, $id], $this->owner()->table('audit_logs')->where('action', 'invitation_sent')->pluck('organization_id')->all());
     }
 
     public function test_branches_are_added_and_renamed(): void
@@ -347,7 +500,7 @@ class StaffTest extends TestCase
         $branch = $this->owner()->table('branches')->insertGetId(['organization_id' => $b, 'name' => 'فرع ب']);
 
         $this->assertState('23503', fn () => $this->owner()->table('staff_memberships')->insert(['organization_id' => $a, 'user_id' => Actors::doctor()->id, 'role' => 'doctor', 'full_name' => 'xx', 'branch_id' => $branch]));
-        $this->assertState('23514', fn () => $this->owner()->table('staff_memberships')->insert(['organization_id' => $a, 'user_id' => Actors::doctor()->id, 'role' => 'doctor'])); // Only a manager may have no name.
+        $this->assertState('23502', fn () => $this->owner()->table('staff_memberships')->insert(['organization_id' => $a, 'user_id' => Actors::doctor()->id, 'role' => 'doctor'])); // Nobody is without a name.
     }
 
     public function test_an_administrator_finds_staff_through_the_institution_and_resets_two_factor(): void
@@ -375,6 +528,10 @@ class StaffTest extends TestCase
         $this->accept()->assertNoContent();
         $this->staffLogin($phone)->assertOk()->assertJsonPath('two_factor', 'setup');
 
+        // Nor someone who has left, whom only the platform could still know.
+        $left = Actors::doctor($manager->organization);
+        $this->owner()->table('staff_memberships')->where('user_id', $left->id)->update(['ended_at' => now()]);
+        $reset($administrator, $left->id)->assertStatus(404);
         // Not someone who works in no institution, of whom this page knows nothing.
         $reset($administrator, Actors::support()->id)->assertStatus(404);
         $reset($administrator, (string) Str::uuid7())->assertStatus(404);
@@ -450,6 +607,11 @@ class StaffTest extends TestCase
     private function add(SignedIn $manager, array $change = []): TestResponse
     {
         return $this->as($manager)->postJson(self::URL.'/staff', $change + ['phone' => self::NEW, 'full_name' => 'اسم تجربة', 'role' => 'doctor']);
+    }
+
+    private function adminAdd(SignedIn $who, string $organization, array $change = []): TestResponse
+    {
+        return $this->as($who)->postJson("/api/v1/admin/organizations/$organization/staff", $change + ['phone' => self::NEW, 'full_name' => 'اسم تجربة', 'role' => 'doctor']);
     }
 
     private function addBranch(SignedIn $manager, string $name): TestResponse

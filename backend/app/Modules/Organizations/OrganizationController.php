@@ -4,11 +4,13 @@ namespace App\Modules\Organizations;
 
 use App\Modules\Accounts\Contact;
 use App\Modules\Accounts\Invitations;
+use App\Modules\Accounts\PersonName;
 use App\Modules\Accounts\TwoFactor;
 use App\Modules\Accounts\User;
 use App\Modules\Shared\Actor;
 use App\Modules\Shared\ApiError;
 use App\Modules\Shared\Page;
+use App\Modules\Shared\PlainText;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\Response;
@@ -31,8 +33,29 @@ final class OrganizationController
         [$memberships, $next] = Page::of(StaffMembership::active(Organization::query()->findOrFail($organization)->id), $request);
         $people = StaffMembership::people($memberships);
 
-        return ['staff' => $memberships->map(fn (StaffMembership $membership) => $membership->shown($people[$membership->user_id])
-            + ['user_id' => $membership->user_id, 'accepted' => $people[$membership->user_id]->isActive()])->all(), 'next' => $next];
+        return ['staff' => $memberships->map(fn (StaffMembership $membership) => self::shownStaff($membership, $people[$membership->user_id]))->all(), 'next' => $next];
+    }
+
+    /** Also for the manager, who cannot give a role to themselves: the doctor of a small clinic is often both. */
+    public function addStaff(Request $request, string $organization): JsonResponse
+    {
+        $organization = Organization::query()->findOrFail($organization);
+        $data = Staff::validated($request, $organization);
+        $person = Invitations::invite($data['phone'], null);
+
+        return response()->json(self::shownStaff(Staff::add($organization, $person, $data), $person), 201);
+    }
+
+    public function removeStaff(Request $request, string $organization, string $membership): Response
+    {
+        $membership = StaffMembership::active($organization)->findOrFail($membership);
+
+        if ($membership->role === 'manager') {
+            throw new ApiError('manager_membership', 'هذا دور مدير المؤسسة. عيّن مديرًا آخر بدلًا من إنهائه.', 422);
+        }
+        Staff::remove($membership, $request->user()->id);
+
+        return response()->noContent();
     }
 
     /**
@@ -66,6 +89,7 @@ final class OrganizationController
             $request->contract(),
             $request->rates(),
             $request->validated('manager_phone'),
+            $request->validated('manager_name'),
             $request->validated('confirm_duplicate', false),
         )), 201);
     }
@@ -93,9 +117,10 @@ final class OrganizationController
     /** @return array<string, mixed> */
     public function replaceManager(Request $request, string $organization): array
     {
-        $data = $request->validate(['phone' => ['bail', 'required', ...Contact::rules('sms')]]);
+        PlainText::normalizeInput($request, 'manager_name');
+        $data = $request->validate(['phone' => ['bail', 'required', ...Contact::rules('sms')], 'manager_name' => PersonName::fullRules()]);
         $organization = Organization::lock($organization);
-        Manager::replace($organization, $data['phone']);
+        Manager::replace($organization, $data['phone'], $data['manager_name']);
 
         return self::shown($organization);
     }
@@ -104,13 +129,23 @@ final class OrganizationController
     public function invite(Request $request, Invitations $invitations, string $organization): Response
     {
         $administrator = $request->user()->id;
-        $manager = Actor::run($administrator, null, fn () => Manager::of(Organization::query()->findOrFail($organization)->id));
+        [$manager, $workplace] = Actor::run($administrator, null, function () use ($organization) {
+            $organization = Organization::query()->findOrFail($organization);
 
-        if (! $invitations->send($manager, $administrator)) {
+            return [Manager::of($organization->id), $organization->workplace()];
+        });
+
+        if (! $invitations->send($manager, $administrator, $workplace)) {
             throw new ApiError('already_accepted', 'قبل المدير الدعوة من قبل، وحسابه يعمل.', 422);
         }
 
         return response()->noContent();
+    }
+
+    /** @return array<string, mixed> with what a manager must not learn */
+    private static function shownStaff(StaffMembership $membership, User $person): array
+    {
+        return $membership->shown($person) + ['user_id' => $person->id, 'accepted' => $person->isActive()];
     }
 
     /** @return array<string, mixed> */

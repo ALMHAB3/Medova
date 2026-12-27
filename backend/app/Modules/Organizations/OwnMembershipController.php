@@ -23,7 +23,7 @@ final class OwnMembershipController
             'type' => $roles[0]->type,
             'city' => $roles[0]->city,
             'status' => $roles[0]->status,
-            'full_name' => $roles->firstWhere('full_name')?->full_name,
+            'full_name' => $roles[0]->full_name,
             'roles' => $roles->map(fn (object $role) => ['role' => $role->role, 'branch_id' => $role->branch_id])->all(),
         ])->values()->all()];
     }

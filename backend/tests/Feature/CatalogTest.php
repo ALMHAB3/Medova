@@ -2,13 +2,15 @@
 
 namespace Tests\Feature;
 
+use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\Support\CommitsData;
+use Tests\Support\InstitutionTables;
 use Tests\TestCase;
 
 /** Rules for everything that the migrations have made or will make. */
 class CatalogTest extends TestCase
 {
-    use CommitsData;
+    use CommitsData, InstitutionTables;
 
     public function test_every_table_forces_row_security_unless_it_is_listed_here(): void
     {
@@ -40,24 +42,149 @@ class CatalogTest extends TestCase
         }
     }
 
-    /** What belongs to an institution is closed to all others, and the setting that names it grants nothing by itself. */
+    /** The setting that names an institution grants nothing by itself, for reading or for writing. */
     public function test_every_table_with_organization_id_forces_rls(): void
     {
-        $tables = $this->owner()->select(<<<'SQL'
-            select relname, relrowsecurity and relforcerowsecurity as forced from pg_class join pg_attribute on attrelid = pg_class.oid
-            where relnamespace = 'app'::regnamespace and relkind in ('r', 'p') and attname = 'organization_id' and not attisdropped
-            SQL);
+        $this->assertContains('staff_memberships', $this->institutionTables());
+        $this->assertSame([], $this->faults());
+    }
 
-        $this->assertContains('staff_memberships', array_column($tables, 'relname'));
-        foreach ($tables as $table) {
-            $this->assertTrue($table->forced, $table->relname);
+    /** The rules above are worth something only if they find what breaks them. */
+    #[DataProvider('badChanges')]
+    public function test_a_change_that_opens_an_institution_is_found(string $sql, string $fault): void
+    {
+        $table = 'create table app.bad (id uuid primary key default uuidv7(), organization_id uuid not null references app.organizations (id));
+            alter table app.bad enable row level security; alter table app.bad force row level security;';
+        $owner = $this->owner();
+        $owner->beginTransaction();
+
+        try {
+            $owner->unprepared($table);
+            $this->assertSame([], $this->faults());
+            $owner->unprepared($sql);
+            $this->assertSame([$fault], $this->faults());
+        } finally {
+            $owner->rollBack();
+        }
+    }
+
+    /** @return array<string, array{string, string}> */
+    public static function badChanges(): array
+    {
+        $own = 'organization_id = (select app.current_organization_id())';
+        $role = "(select app.has_organization_role(app.current_organization_id(), '{manager}'))";
+        $policy = fn (string $rule) => "create policy bad_policy on app.bad $rule";
+
+        return [
+            'insert with check (true)' => [$policy('for insert to medova_app with check (true)'), 'bad.bad_policy: with_check'],
+            'insert with the role only' => [$policy("for insert to medova_app with check ($role)"), 'bad.bad_policy: with_check'],
+            'insert with the institution only' => [$policy("for insert to medova_app with check ($own)"), 'bad.bad_policy: with_check'],
+            'insert with either' => [$policy("for insert to medova_app with check ($own or $role)"), 'bad.bad_policy: with_check'],
+            'update of anything' => [$policy("for update to medova_app using (true) with check ($own and $role)"), 'bad.bad_policy: qual'],
+            'update into anything' => [$policy("for update to medova_app using ($own and $role) with check (true)"), 'bad.bad_policy: with_check'],
+            'everything, for everyone' => [$policy("using ($own and $role) with check ($role)"), 'bad.bad_policy: with_check'],
+            'delete' => [$policy("for delete to medova_app using ($own)"), 'bad.bad_policy: qual'],
+            'select' => [$policy("for select to medova_app using ($own)"), 'bad.bad_policy: qual'],
+            'view' => ['create view app.bad_view as select * from app.staff_memberships', 'bad_view: reads as its owner'],
+            'view that says so' => ['create view app.bad_view with (security_invoker = false) as select * from app.staff_memberships', 'bad_view: reads as its owner'],
+            'materialized view' => ['create materialized view app.bad_view as select * from app.staff_memberships', 'bad_view: reads as its owner'],
+            'child without a foreign key' => ['create table app.bad_child (id uuid primary key, bad_id uuid not null);
+                alter table app.bad_child enable row level security; alter table app.bad_child force row level security', 'bad_child.bad_id: no foreign key'],
+            'not forced' => ['alter table app.bad no force row level security', 'bad: row security not forced'],
+        ];
+    }
+
+    public function test_rules_that_are_right_are_not_faults(): void
+    {
+        $this->owner()->beginTransaction();
+
+        try {
+            $this->owner()->unprepared(<<<'SQL'
+                create table app.good (id uuid primary key default uuidv7(), organization_id uuid not null references app.organizations (id));
+                alter table app.good enable row level security;
+                alter table app.good force row level security;
+                create policy good_policy on app.good to medova_app using (organization_id = app.current_organization_id() and app.has_organization_role(app.current_organization_id(), '{doctor}'));
+                create view app.good_view with (security_invoker = true) as select * from app.good;
+                SQL);
+            $this->assertSame([], $this->faults());
+        } finally {
+            $this->owner()->rollBack();
+        }
+    }
+
+    /**
+     * What the catalog can say about the wall between institutions. Whether a rule that looks right also works is for
+     * IsolationTest.
+     *
+     * @return list<string>
+     */
+    private function faults(): array
+    {
+        // Policies that do not name the institution and a role in it, what each clause says instead, and why that is right.
+        $others = [
+            'organizations_administrator' => 'has_platform_role(', // Medova itself. False while an institution is chosen.
+            'institution_contracts_administrator' => 'has_platform_role(',
+            'commission_rates_administrator' => 'has_platform_role(',
+            'staff_memberships_administrator' => 'has_platform_role(',
+            'organizations_finance' => 'has_platform_role(',
+            'institution_contracts_finance' => 'has_platform_role(',
+            'commission_rates_finance' => 'has_platform_role(',
+            'staff_memberships_finance' => 'has_platform_role(',
+            'audit_logs_insert' => 'true', // Insert only, and the stamp trigger writes who and where.
+        ];
+        // Ids without a foreign key, because the entry must outlive whatever it describes.
+        $unbound = ['audit_logs.actor_user_id', 'audit_logs.organization_id', 'audit_logs.patient_id', 'audit_logs.subject_id', 'audit_logs.request_id'];
+        $faults = [];
+        $tables = $this->institutionTables();
+        $list = '{'.implode(',', $tables).'}';
+
+        foreach ($this->owner()->select("select relname from pg_class where relnamespace = 'app'::regnamespace and relname = any (?) and not (relrowsecurity and relforcerowsecurity) order by 1", [$list]) as $table) {
+            $faults[] = "$table->relname: row security not forced";
         }
 
-        $policies = $this->owner()->select("select tablename, policyname, coalesce(qual, '') || ' ' || coalesce(with_check, '') as rule from pg_policies where schemaname = 'app'");
-        $using = array_filter($policies, fn ($policy) => str_contains($policy->rule, 'current_organization_id'));
-        $this->assertNotEmpty($using);
-        foreach ($using as $policy) {
-            $this->assertStringContainsString('has_organization_role', $policy->rule, "$policy->tablename: $policy->policyname");
+        $policies = $this->owner()->select("select * from pg_policies where schemaname = 'app' and tablename = any (?) and roles && '{medova_app,public}' order by policyname", [$list]);
+        foreach ($policies as $policy) {
+            $clauses = match ($policy->cmd) {
+                'INSERT' => ['with_check'],
+                'SELECT', 'DELETE' => ['qual'],
+                'UPDATE', 'ALL' => ['qual', 'with_check'],
+            };
+            foreach ($clauses as $clause) {
+                $rule = $policy->$clause ?? $policy->qual; // Without a check of its own, a new row must fit the first clause.
+                $other = $others[$policy->policyname] ?? null;
+                if ($other !== null ? ! str_contains($rule, $other) : ! $this->namesInstitutionAndRole($rule, $policy->tablename)) {
+                    $faults[] = "$policy->tablename.$policy->policyname: $clause";
+                }
+            }
         }
+
+        // Such a view runs as medova_owner, whom every table lets read everything.
+        foreach ($this->owner()->select("select relname from pg_class where relnamespace = 'app'::regnamespace and (relkind = 'm' or (relkind = 'v'
+            and not coalesce((select option_value::boolean from pg_options_to_table(reloptions) where option_name = 'security_invoker'), false))) order by 1") as $view) {
+            $faults[] = "$view->relname: reads as its owner";
+        }
+
+        // Without a foreign key nothing says that a child belongs to an institution, and the rules above would pass it by.
+        foreach ($this->owner()->select(<<<'SQL'
+            select relname || '.' || attname as name from pg_attribute join pg_class on pg_class.oid = attrelid
+            where relnamespace = 'app'::regnamespace and relkind in ('r', 'p') and atttypid = 'uuid'::regtype and attnum > 0 and not attisdropped and attname <> 'id'
+                and not exists (select from pg_constraint where contype = 'f' and conrelid = attrelid and attnum = any (conkey))
+            order by 1
+            SQL) as $column) {
+            if (! in_array($column->name, $unbound, true)) {
+                $faults[] = "$column->name: no foreign key";
+            }
+        }
+
+        return $faults;
+    }
+
+    private function namesInstitutionAndRole(string $rule, string $table): bool
+    {
+        $column = $table === 'organizations' ? 'id' : 'organization_id';
+
+        return preg_match("/[( .]$column = (?:\( SELECT )?(?:app\.)?current_organization_id\(\)/", $rule) === 1
+            && preg_match('/(?<!NOT )(?:app\.)?has_organization_role\((?:app\.)?current_organization_id\(\), /', $rule) === 1
+            && ! str_contains($rule, ' OR ');
     }
 }
