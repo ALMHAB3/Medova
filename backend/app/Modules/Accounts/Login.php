@@ -2,13 +2,64 @@
 
 namespace App\Modules\Accounts;
 
+use App\Modules\Shared\Actor;
+use App\Modules\Shared\ApiError;
+use App\Modules\Shared\Audit;
+use Illuminate\Support\Str;
+
 final class Login
 {
-    /** The only way a token is made. Its text is shown once; the database keeps a hash. The name is the device. */
+    /** Returns a token. Whatever is wrong, the answer and the work are the same: nobody learns which accounts exist. */
+    public static function attempt(string $login, string $password, string $deviceId): string
+    {
+        [$channel, $to] = Contact::fromLogin($login);
+        $user = User::findByVerified($channel, $to);
+
+        // Guesses from elsewhere fill the counter of the login, and must not lock out a device that has logged in
+        // before. Only someone who holds that device's id could notice the difference.
+        $userId = $user->id ?? (string) Str::uuid7();
+        $known = Actor::run($userId, null, fn () => KnownDevices::has($userId, $deviceId));
+
+        if (! Passwords::check($user, $password, $known ? self::deviceCounter($user, KnownDevices::hash($deviceId)) : "login:$channel:$to")) {
+            Actor::run(null, null, fn () => Audit::denied('login_failed', null, 'invalid_login', $user ? 'user' : null, $user?->id));
+
+            throw self::invalid();
+        }
+
+        return Actor::run($user->id, null, function () use ($user, $deviceId) {
+            // A password or contact changed since it was compared must not give a session.
+            if (User::lock($user->id)->credentialsHash() !== $user->credentialsHash()) {
+                throw self::invalid();
+            }
+            Audit::allowed('login_succeeded');
+
+            return self::issueToken($user, $deviceId);
+        });
+    }
+
+    /**
+     * The only way a token is made, inside Actor::run for the user, whose row must be locked or new. The device is
+     * known from then on. The owner gets a notice if it is not their first.
+     */
     public static function issueToken(User $user, string $deviceId): string
     {
-        $expires = $user->kind === 'staff' ? now()->addHours(12) : now()->addDays(90);
+        Actor::ensureActive();
 
-        return $user->createToken($deviceId, ['*'], $expires)->plainTextToken;
+        if (KnownDevices::remember($user->id, $deviceId)) {
+            AccountNotices::securityChanged($user, 'new_device');
+        }
+
+        return Sessions::start($user, $deviceId);
+    }
+
+    /** One counter for all wrong passwords from a known device. It starts again when the password has changed. */
+    public static function deviceCounter(User $user, string $deviceHash): string
+    {
+        return "device:$user->id:$deviceHash:{$user->credentialsHash()}";
+    }
+
+    private static function invalid(): ApiError
+    {
+        return new ApiError('invalid_login', 'بيانات الدخول أو كلمة المرور غير صحيحة.', 401);
     }
 }

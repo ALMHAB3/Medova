@@ -3,6 +3,7 @@
 namespace Tests\Feature\Accounts;
 
 use App\Modules\Accounts\LogCodeSender;
+use App\Modules\Shared\Http\LimitPublicRequests;
 use Illuminate\Support\Facades\Auth;
 use Illuminate\Support\Facades\Route;
 use Illuminate\Support\Str;
@@ -61,19 +62,27 @@ class ProfileTest extends TestCase
 
     public function test_every_route_needs_a_login_unless_it_is_listed_here(): void
     {
-        $public = [];
+        $public = $withoutActor = [];
         foreach (Route::getRoutes() as $route) {
             $middleware = Route::gatherRouteMiddleware($route);
             $login = array_search('Illuminate\Auth\Middleware\Authenticate:sanctum', $middleware);
             $actor = array_search('App\Modules\Shared\Http\BindActor', $middleware);
 
-            if ($login === false || $actor === false || $login > $actor) {
+            if ($login === false) {
                 $public[] = $route->uri();
+                $this->assertSame($route->uri() !== 'api/v1/health', in_array(LimitPublicRequests::class, $middleware), $route->uri());
+            } elseif ($actor === false || $login > $actor) {
+                $withoutActor[] = $route->uri();
             }
         }
 
         sort($public);
-        $this->assertSame(['api/v1/auth/register', 'api/v1/auth/register/verify', 'api/v1/health'], $public);
+        $this->assertSame([
+            'api/v1/auth/login', 'api/v1/auth/recover', 'api/v1/auth/recover/complete',
+            'api/v1/auth/register', 'api/v1/auth/register/verify', 'api/v1/health',
+        ], $public);
+        // These need a login, but start the actor's transaction themselves, because codes refuse to be inside one.
+        $this->assertSame(['api/v1/me/contacts', 'api/v1/me/contacts/verify'], $withoutActor);
     }
 
     public function test_the_development_sender_writes_to_its_own_file_and_not_in_production(): void
@@ -83,6 +92,8 @@ class ProfileTest extends TestCase
         try {
             (new LogCodeSender($file))->send('sms', '+218910000001', '123456');
             $this->assertStringContainsString('sms +218910000001 code 123456', file_get_contents($file));
+            (new LogCodeSender($file))->notice('sms', '+218910000001', 'new_device');
+            $this->assertStringContainsString('notice new_device: '.trans('notices.new_device'), file_get_contents($file));
             $this->assertSame('0600', substr(sprintf('%o', fileperms($file)), -4));
         } finally {
             unlink($file);

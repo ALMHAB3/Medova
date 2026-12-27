@@ -52,8 +52,8 @@ class VerificationCodesTest extends TestCase
             $this->assertThrows(fn () => DB::statement($sql), fn (QueryException $e) => $e->getCode() === '42501');
         }
 
-        $tables = $this->owner()->select("select relname from pg_class where relnamespace = 'app'::regnamespace and relname in ('patients', 'verification_codes') and relrowsecurity and relforcerowsecurity");
-        $this->assertCount(2, $tables);
+        $tables = $this->owner()->select("select relname from pg_class where relnamespace = 'app'::regnamespace and relname in ('patients', 'verification_codes', 'users', 'known_devices') and relrowsecurity and relforcerowsecurity");
+        $this->assertCount(4, $tables);
 
         $functions = $this->owner()->select("select proconfig, proacl::text as acl from pg_proc where pronamespace = 'app'::regnamespace and prosecdef");
         $this->assertGreaterThanOrEqual(6, count($functions));

@@ -2,10 +2,14 @@
 
 namespace App\Modules\Accounts;
 
+use App\Modules\Shared\KeyedHash;
 use Illuminate\Foundation\Auth\User as Authenticatable;
 use Laravel\Sanctum\HasApiTokens;
 
-/** An account. The table has no row security, because login must find it first: only this module may query it. */
+/**
+ * An account. Every row can be read, because login must find it before anyone is the actor: only this module may
+ * query it. The database lets an account change only itself, inside Actor::run.
+ */
 class User extends Authenticatable
 {
     use HasApiTokens;
@@ -27,7 +31,23 @@ class User extends Authenticatable
     {
         $column = self::contactColumn($channel);
 
-        return self::query()->where($column, $contact)->whereNotNull("{$column}_verified_at")->first();
+        // lower() is what the unique index of the emails is on; they are stored in lower case.
+        return self::query()->whereRaw($channel === 'email' ? 'lower(email) = ?' : 'phone = ?', [$contact])->whereNotNull("{$column}_verified_at")->first();
+    }
+
+    /** The account as saved now. Nobody else can change it, or start a session for it, until this transaction ends. */
+    public static function lock(string $id): self
+    {
+        return self::query()->whereKey($id)->lockForUpdate()->sole();
+    }
+
+    /** Differs after every change of the password or a contact, even one that was changed back. */
+    public function credentialsHash(): string
+    {
+        return KeyedHash::of('credentials', json_encode(array_map(
+            $this->getRawOriginal(...),
+            ['password', 'phone', 'phone_verified_at', 'email', 'email_verified_at'],
+        ), JSON_THROW_ON_ERROR));
     }
 
     public static function contactColumn(string $channel): string

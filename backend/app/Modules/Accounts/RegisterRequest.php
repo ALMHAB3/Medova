@@ -2,11 +2,8 @@
 
 namespace App\Modules\Accounts;
 
-use App\Modules\Shared\ApiError;
 use App\Modules\Shared\Digits;
-use App\Modules\Shared\PhoneNumber;
 use Carbon\CarbonImmutable;
-use Closure;
 use Illuminate\Foundation\Http\FormRequest;
 
 final class RegisterRequest extends FormRequest
@@ -19,7 +16,7 @@ final class RegisterRequest extends FormRequest
             'father_name' => PersonName::normalize(...),
             'family_name' => PersonName::normalize(...),
             'birth_date' => Digits::toAscii(...),
-            'phone' => $this->phone(...),
+            'phone' => fn (string $phone) => Contact::normalize('sms', $phone),
             'username' => strtolower(...),
             'email' => strtolower(...),
             'device_id' => strtolower(...),
@@ -44,10 +41,10 @@ final class RegisterRequest extends FormRequest
             'family_name' => $name,
             'birth_date' => ['bail', 'required', 'string', 'date_format:Y-m-d', 'after_or_equal:1900-01-01', "before_or_equal:$youngest"],
             'sex' => ['bail', 'required', 'string', 'in:male,female'],
-            'phone' => ['bail', 'required', 'string', $this->validPhone(...)],
+            'phone' => ['bail', 'required', ...Contact::rules('sms')],
             'username' => ['bail', 'required', 'string', 'regex:/^[a-z][a-z0-9_]{3,29}$/D'],
-            'email' => ['bail', 'nullable', 'required_if:channel,email', 'string', 'max:254', 'email:filter'],
-            'password' => ['bail', 'required', 'string', 'between:10,128', $this->notGuessable(...)],
+            'email' => ['bail', 'nullable', 'required_if:channel,email', ...Contact::rules('email')],
+            'password' => Passwords::rules($this->text('phone'), $this->text('username')),
             'channel' => ['bail', 'required', 'string', 'in:sms,email'],
             'device_id' => ['bail', 'required', 'string', 'uuid'],
         ];
@@ -70,34 +67,8 @@ final class RegisterRequest extends FormRequest
         return config('medova.accounts.minimum_age');
     }
 
-    private function phone(string $phone): string
+    private function text(string $field): ?string
     {
-        try {
-            return PhoneNumber::normalize($phone);
-        } catch (ApiError) {
-            return $phone; // The rule below reports it, together with the other fields.
-        }
-    }
-
-    private function validPhone(string $attribute, mixed $value, Closure $fail): void
-    {
-        try {
-            PhoneNumber::normalize($value);
-        } catch (ApiError $e) {
-            $fail($e->getMessage());
-        }
-    }
-
-    private function notGuessable(string $attribute, mixed $value, Closure $fail): void
-    {
-        $password = strtolower(Digits::toAscii($value));
-        $phone = is_string($this->input('phone')) ? substr($this->input('phone'), -9) : '';
-        $username = is_string($this->input('username')) ? $this->input('username') : '';
-
-        // The phone may be written in groups. A shorter value is invalid, and is reported by its own rule.
-        if ((strlen($phone) === 9 && str_contains(preg_replace('/[^0-9]/', '', $password), $phone))
-            || (strlen($username) >= 4 && str_contains($password, $username))) {
-            $fail('يجب ألا تحتوي كلمة المرور على رقم هاتفك أو اسم المستخدم.');
-        }
+        return is_string($this->input($field)) ? $this->input($field) : null;
     }
 }

@@ -20,9 +20,9 @@ class AccountsSchemaTest extends TestCase
     /** Exact, so that a later grant must be stated here too. */
     public function test_the_application_has_exactly_these_rights(): void
     {
-        $tables = "('users', 'patients', 'personal_access_tokens', 'verification_codes')";
+        $tables = "('users', 'patients', 'personal_access_tokens', 'verification_codes', 'known_devices')";
         $whole = $this->owner()->select("select table_name || ' ' || privilege_type as p from information_schema.role_table_grants where grantee in ('medova_app', 'PUBLIC') and table_schema = 'app' and table_name in $tables order by 1");
-        $this->assertSame(['patients SELECT', 'personal_access_tokens INSERT', 'personal_access_tokens SELECT', 'users SELECT'], array_column($whole, 'p'));
+        $this->assertSame(['known_devices SELECT', 'patients SELECT', 'personal_access_tokens DELETE', 'personal_access_tokens INSERT', 'personal_access_tokens SELECT', 'users SELECT'], array_column($whole, 'p'));
 
         // Rights given on single columns only.
         $columns = $this->owner()->select(<<<SQL
@@ -32,9 +32,12 @@ class AccountsSchemaTest extends TestCase
             group by 1 order by 1
             SQL);
         $this->assertSame([
+            'known_devices INSERT' => 'user_id,device_hash',
+            'known_devices UPDATE' => 'last_seen_at',
             'patients INSERT' => 'user_id,file_number,first_name,father_name,family_name,birth_date,sex',
             'personal_access_tokens UPDATE' => 'last_used_at',
             'users INSERT' => 'id,kind,username,phone,phone_verified_at,email,email_verified_at,password',
+            'users UPDATE' => 'phone,phone_verified_at,email,email_verified_at,password',
         ], array_column($columns, 'columns', 'p'));
     }
 
@@ -81,7 +84,7 @@ class AccountsSchemaTest extends TestCase
     {
         $this->addUser(['kind' => 'staff', 'username' => null, 'phone_verified_at' => null, 'password' => null]);
 
-        Login::issueToken(User::query()->sole(), 'device');
+        Actor::run(self::ID, null, fn () => Login::issueToken(User::query()->sole(), 'device'));
 
         $this->assertEqualsWithDelta(time() + 12 * 3600, strtotime($this->owner()->table('personal_access_tokens')->value('expires_at')), 30);
     }

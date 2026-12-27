@@ -17,6 +17,8 @@ php artisan serve               # http://127.0.0.1:8000/api/v1/health
 
 Both `.env` files are ignored by Git. Never commit them, and use fake data only: the repository is public.
 
+Notices and recovery codes are sent by a queue worker, so keep one running in a second terminal: `php artisan queue:work`. Locally every message goes to `backend/storage/app/private/dev-codes.log`.
+
 ## Checks
 
 From `backend/`, the same checks CI runs:

@@ -3,6 +3,7 @@
 namespace Tests\Feature\Accounts;
 
 use App\Modules\Accounts\CodeDeliveryFailed;
+use App\Modules\Accounts\KnownDevices;
 use App\Modules\Accounts\Patient;
 use App\Modules\Shared\Actor;
 use App\Modules\Shared\FileNumber;
@@ -50,7 +51,7 @@ class RegistrationTest extends TestCase
         $this->assertStringStartsWith('$argon2id$', $user->password);
 
         $token = $this->owner()->table('personal_access_tokens')->sole();
-        $this->assertSame([$user->id, '01900000-0000-4000-8000-0000000000d1'], [$token->tokenable_id, $token->name]);
+        $this->assertSame([$user->id, KnownDevices::hash('01900000-0000-4000-8000-0000000000d1')], [$token->tokenable_id, $token->name]);
         $this->assertEqualsWithDelta(now()->addDays(90)->timestamp, strtotime($token->expires_at), 60);
         $this->assertStringNotContainsString($token->token, $response->json('token'));
 

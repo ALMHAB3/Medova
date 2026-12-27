@@ -11,7 +11,7 @@ interface CodeSender
     /**
      * Sends a short message that holds no code.
      *
-     * @param  string  $notice  which message, for example account_exists
+     * @param  string  $notice  which message: a key of lang/ar/notices.php, where its text is
      *
      * @throws CodeDeliveryFailed
      */

@@ -31,4 +31,12 @@ final class AssignRequestId
     {
         return request()->attributes->has(self::class) ? (request()->ip() ?: null) : null;
     }
+
+    /** What the client calls itself, at most 200 letters. Null if it says nothing, or has invisible or invalid ones. */
+    public static function userAgent(): ?string
+    {
+        $agent = request()->attributes->has(self::class) ? trim((string) request()->userAgent()) : '';
+
+        return preg_match('/^\P{C}+$/Du', $agent) === 1 ? mb_substr($agent, 0, 200) : null;
+    }
 }

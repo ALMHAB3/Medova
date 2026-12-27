@@ -2,14 +2,12 @@
 
 namespace App\Modules\Accounts;
 
-use App\Modules\Shared\ApiError;
 use App\Modules\Shared\ClientKey;
 use App\Modules\Shared\KeyedHash;
 use App\Modules\Shared\RateLimit;
 use Closure;
 use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
-use Illuminate\Support\Facades\Log;
 use LogicException;
 use Throwable;
 
@@ -20,7 +18,7 @@ use Throwable;
  */
 final class VerificationCodes
 {
-    public function __construct(private readonly CodeSender $sender) {}
+    public function __construct(private readonly Delivery $delivery) {}
 
     /**
      * Sends a code and returns the challenge id. A new invitation ends the earlier ones to the same destination.
@@ -39,7 +37,7 @@ final class VerificationCodes
         try {
             $code = $notice === null ? $this->newCode() : null;
             $id = $this->create($purpose, $channel, $to, value($payload), $code);
-            $this->deliver($channel, $to, $code, $notice);
+            $notice === null ? $this->delivery->code($channel, $to, $code) : $this->delivery->notice($channel, $to, $notice);
         } catch (Throwable $e) {
             $giveBack();
             if ($id !== null) {
@@ -91,7 +89,7 @@ final class VerificationCodes
             return false;
         }
 
-        $this->deliver($channel, $to, $code, null);
+        $this->delivery->code($channel, $to, $code);
 
         return true;
     }
@@ -99,22 +97,32 @@ final class VerificationCodes
     /**
      * Returns the payload of the right code, once. Every other case gives the same error.
      *
+     * @param  ?Closure(array<string, mixed>): void  $check  runs once the code is right. If it throws, the code can be
+     *                                                       used again while tries are left.
      * @return array<string, mixed>
+     *
+     * @throws InvalidCode
      */
-    public function consume(string $challengeId, string $purpose, string $code): array
+    public function consume(string $challengeId, string $purpose, string $code, ?Closure $check = null): array
     {
         $this->refuseTransaction(); // The try must be committed before the code is compared.
 
         $try = DB::selectOne('select * from app.try_verification_code(?, ?)', [$challengeId, $purpose]);
 
-        // Only one of several right answers at the same moment removes the challenge.
-        if (! $try
-            || ! hash_equals($try->code_hash ?? str_repeat('-', 64), $this->codeHash($purpose, $try->destination_hash, $code))
-            || ! $this->remove($challengeId)) {
-            throw new ApiError('invalid_code', 'الرمز غير صحيح أو انتهت صلاحيته. تأكد منه أو اطلب رمزًا جديدًا.', 422);
+        if (! $try) {
+            throw new InvalidCode;
+        }
+        if (! hash_equals($try->code_hash ?? str_repeat('-', 64), $this->codeHash($purpose, $try->destination_hash, $code))) {
+            throw new InvalidCode(rescue(fn () => $this->decrypt($try->payload), [], report: false)); // Unreadable once APP_KEY has changed.
+        }
+        $payload = $this->decrypt($try->payload);
+
+        if ($check) {
+            $check($payload);
         }
 
-        return json_decode(Crypt::decryptString($try->payload), true, flags: JSON_THROW_ON_ERROR);
+        // Only one of several right answers at the same moment removes the challenge.
+        return $this->remove($challengeId) ? $payload : throw new InvalidCode($payload);
     }
 
     /** Deletes what has expired, with the personal data in it. Returns how many. */
@@ -146,18 +154,6 @@ final class VerificationCodes
         ]);
     }
 
-    private function deliver(string $channel, string $to, ?string $code, ?string $notice): void
-    {
-        try {
-            $notice === null ? $this->sender->send($channel, $to, $code) : $this->sender->notice($channel, $to, $notice);
-        } catch (Throwable $e) {
-            // Only the class, and not attached: a provider's message may repeat the phone and the code.
-            Log::error('Code not delivered', ['channel' => $channel, 'cause' => $e::class]);
-
-            throw new ApiError('delivery_failed', 'تعذر إرسال الرمز الآن. حاول مرة أخرى بعد قليل.', 503);
-        }
-    }
-
     private function remove(string $challengeId): bool
     {
         return (bool) DB::scalar('select app.remove_verification_code(?)', [$challengeId]);
@@ -172,6 +168,12 @@ final class VerificationCodes
     private function encrypt(array $payload): string
     {
         return Crypt::encryptString(json_encode($payload, JSON_THROW_ON_ERROR));
+    }
+
+    /** @return array<string, mixed> */
+    private function decrypt(string $payload): array
+    {
+        return json_decode(Crypt::decryptString($payload), true, flags: JSON_THROW_ON_ERROR);
     }
 
     private function destinationHash(string $channel, string $to): string
