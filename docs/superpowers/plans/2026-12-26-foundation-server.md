@@ -34,7 +34,7 @@
 
 **Goal:** A tested Laravel API in which every account, role, institution boundary, consent and record view is enforced twice (application and database) and logged once, immutably.
 
-**Architecture:** One Laravel application split into modules under `app/Modules`. Every request runs inside `Actor::run`, which opens a transaction and sets the acting user and institution as transaction-local PostgreSQL settings; row-level security (RLS) policies read them. The application connects as a role that owns nothing and cannot bypass RLS.
+**Architecture:** One Laravel application split into modules under `app/Modules`. Every request runs inside `Actor::run`, which opens a transaction and sets the acting user and institution as transaction-local PostgreSQL settings; row-level security (RLS) policies read them. The `actor` middleware does this for a logged-in user. Routes that create or authenticate a user (register, verify, login, recovery, invitation, two-factor verify) do not carry `actor`; they call `Actor::run` themselves with the right user. The application connects as a role that owns nothing and cannot bypass RLS.
 
 **Tech Stack:** PHP 8.3, Laravel 13, Sanctum 4, `pragmarx/google2fa` 9, PostgreSQL 18, Redis, PHPUnit, Pint, Docker Compose, pgBackRest, GitHub Actions.
 
@@ -126,7 +126,7 @@ public function test_unexpected_error_is_generic() {
 - `Actor::run(?string $userId, ?string $organizationId, Closure $work): mixed` — one transaction, `set_config('app.user_id', …, true)` and `app.organization_id` likewise. Nesting with a different actor throws `LogicException`.
 - SQL `app.current_user_id(): uuid`, `app.current_organization_id(): uuid`; null when unset or empty.
 - `Audit::allowed(string $action, ?string $patientId = null, ?string $subjectType = null, ?string $subjectId = null): void` — same transaction as the work.
-- `Audit::denied(string $action, ?string $patientId, string $reason): void` — queued on the request and written in a fresh transaction after rollback.
+- `Audit::denied(string $action, ?string $patientId, string $reason, ?string $subjectType = null, ?string $subjectId = null): void` — queued on the request and written in a fresh transaction after rollback.
 - Middleware alias `actor`.
 - Table `audit_logs(id, occurred_at, actor_user_id, organization_id, action, patient_id, subject_type, subject_id, outcome, reason, ip inet, request_id uuid)`; `outcome in ('allowed','denied')`.
 
@@ -151,7 +151,7 @@ public function test_unexpected_error_is_generic() {
 - `POST /auth/register` → 202 `{"challenge_id"}`; `POST /auth/register/verify` → 201 `{"token","patient":{"file_number"}}`.
 - Tables `users(id, username, phone, phone_verified_at, email, email_verified_at, password, kind)` with `kind in ('patient','staff')`; `patients(id, user_id null, file_number, first_name, father_name, family_name, birth_date, sex)`; `verification_codes`.
 
-**Rules:** first, father and family name each 2–50 letters; `sex in ('male','female')`; age ≥ 16 on the day (`config medova.accounts.minimum_age = 16`); username `^[a-z][a-z0-9_]{3,29}$`, stored lower-case; email optional; password 10–128 characters and not equal to or containing the phone or username. Code: 6 digits, 10 minutes, 5 wrong tries, single use, stored as a keyed hash. At most 3 sends per hour per destination and 10 per IP. File number: `MDV-` + 9 random digits + 1 Luhn check digit.
+**Rules:** first, father and family name each 2–50 letters; `sex in ('male','female')`; age ≥ 16 on the day (`config medova.accounts.minimum_age = 16`); username `^[a-z][a-z0-9_]{3,29}$`, stored lower-case; email optional; password 10–128 characters and not equal to or containing the phone or username. Code: 6 digits, 10 minutes, 5 wrong tries, single use, stored as a keyed hash. Each try is counted by one atomic update, committed in its own transaction **before** the code is compared, so parallel guesses cannot exceed the limit and the rollback of a 4xx cannot undo the count. At most 3 sends per hour per destination and 10 per IP. File number: `MDV-` + 9 random digits + 1 Luhn check digit.
 
 - [ ] **Step 1: Write failing tests**
 
@@ -162,9 +162,9 @@ public static function sameNumber(): array {
     return [['0912345678'], ['091 234 5678'], ['91-2345678'], ['+218912345678'], ['00218912345678'], ['٠٩١٢٣٤٥٦٧٨']];
 }
 ```
-Feature tests: `test_no_user_exists_before_verification`; `test_verified_channel_only_is_marked` (code by email leaves `phone_verified_at` null); `test_taken_phone_gives_same_202_as_new_phone` and its owner receives a notice instead of a code; `test_taken_username_is_422_username_taken`; `test_two_simultaneous_same_username_create_one_user` (second → 422, two connections); `test_sixth_wrong_code_kills_challenge`; `test_code_works_once`; `test_expired_code_is_refused`; `test_day_before_16th_birthday_is_refused_and_birthday_is_accepted`; `test_failed_delivery_returns_503_and_does_not_count` (`error.code` = `delivery_failed`); `test_patient_sees_only_own_patient_row`.
+Feature tests: `test_no_user_exists_before_verification`; `test_verified_channel_only_is_marked` (code by email leaves `phone_verified_at` null); `test_taken_phone_gives_same_202_as_new_phone` and its owner receives a notice instead of a code; `test_taken_username_is_422_username_taken`; `test_two_simultaneous_same_username_create_one_user` (second → 422, two connections); `test_sixth_wrong_code_kills_challenge` (over HTTP, and the right code is then refused too); `test_parallel_wrong_codes_never_compare_more_than_five` (several connections); `test_code_works_once`; `test_expired_code_is_refused`; `test_day_before_16th_birthday_is_refused_and_birthday_is_accepted`; `test_failed_delivery_returns_503_and_does_not_count` (`error.code` = `delivery_failed`); `test_patient_sees_only_own_patient_row`.
 - [ ] **Step 2:** Run → FAIL.
-- [ ] **Step 3: Implement.** Pending registration data lives encrypted in the challenge payload, with the password already hashed. Unique indexes: `username`; `phone where phone_verified_at is not null`; `lower(email) where email_verified_at is not null`; map violations to `ApiError`. `users` has no RLS, but only the Accounts module queries it. `patients` RLS: select, insert and update where `user_id = app.current_user_id()`; verification runs the insert through `Actor::run($newUserId, null, …)`.
+- [ ] **Step 3: Implement.** Pending registration data lives encrypted in the challenge payload, with the password already hashed. Unique indexes: `username`; `phone where phone_verified_at is not null`; `lower(email) where email_verified_at is not null`; map violations to `ApiError`. `users` has no RLS, but only the Accounts module queries it. `patients` RLS: select, insert and update where `user_id = app.current_user_id()`; verification runs the insert through `Actor::run($newUserId, null, …)`. The register and verify routes do not carry `actor`.
 - [ ] **Step 4:** Run → PASS. Commit.
 
 ### Task 4: Login, devices and recovery
@@ -178,9 +178,9 @@ Feature tests: `test_no_user_exists_before_verification`; `test_verified_channel
 - `AccountNotices::securityChanged(User $user, string $what): void` → every verified channel, including a replaced one.
 - `Login::issueToken(User $user, string $deviceId): string` — patient 90 days, staff 12 hours.
 
-- [ ] **Step 1: Write failing tests:** `test_login_with_phone_or_verified_email`; `test_username_is_not_a_login`; `test_unverified_email_cannot_log_in`; `test_wrong_password_and_unknown_account_answer_identically` (same status, body, and a password hash is computed in both); `test_unknown_device_logs_in_and_sends_one_notice_known_device_sends_none`; `test_tenth_failure_in_15_minutes_is_429` per account and per IP, and a correct password then also waits; `test_recovery_code_goes_only_to_the_typed_channel`; `test_recovery_by_unverified_email_or_unknown_login_answers_202_and_sends_nothing`; `test_recovery_ends_all_sessions_and_notifies_every_verified_channel`; `test_staff_still_need_two_factor_after_recovery`; `test_password_change_ends_all_other_sessions_and_notifies`; `test_expired_token_is_401`; `test_user_cannot_revoke_another_users_session` (404).
+- [ ] **Step 1: Write failing tests:** `test_login_with_phone_or_verified_email`; `test_username_is_not_a_login`; `test_unverified_email_cannot_log_in`; `test_wrong_password_and_unknown_account_answer_identically` (same status, body, and a password hash is computed in both); `test_unknown_device_logs_in_and_sends_one_notice_known_device_sends_none`; `test_tenth_failure_in_15_minutes_is_429` per account and per IP, and a correct password then also waits; `test_failed_attempts_are_still_counted_after_the_4xx` (login and recovery, over HTTP); `test_parallel_wrong_recovery_codes_never_compare_more_than_five`; `test_recovery_code_goes_only_to_the_typed_channel`; `test_recovery_by_unverified_email_or_unknown_login_answers_202_and_sends_nothing`; `test_recovery_ends_all_sessions_and_notifies_every_verified_channel`; `test_staff_still_need_two_factor_after_recovery`; `test_password_change_ends_all_other_sessions_and_notifies`; `test_expired_token_is_401`; `test_user_cannot_revoke_another_users_session` (404).
 - [ ] **Step 2:** Run → FAIL.
-- [ ] **Step 3: Implement.** Audit `login_succeeded`, `login_failed`, `password_changed`, `session_revoked`. Rate-limit keys use a hash of the login, never the plain value.
+- [ ] **Step 3: Implement.** Login and recovery routes do not carry `actor`. Audit `login_succeeded` inside `Actor::run($user->id, null, …)`; `login_failed` with `Audit::denied` inside `Actor::run(null, null, …)`, with the user as subject when the account exists; and `password_changed`, `session_revoked`. Failed logins and wrong recovery codes are counted as in Task 3: atomically and committed before the password or code is compared. Rate-limit keys use a hash of the login, never the plain value.
 - [ ] **Step 4:** Run → PASS. Commit.
 
 ### Task 5: Staff accounts, platform roles and two-factor
@@ -194,9 +194,9 @@ Feature tests: `test_no_user_exists_before_verification`; `test_verified_channel
 - Middleware alias `two-factor`: a staff token without it reaches only `/auth/*`; otherwise 403 `two_factor_required`.
 - `php artisan medova:create-administrator` prompts for phone, email and password; refuses if an administrator exists.
 
-- [ ] **Step 1: Write failing tests:** `test_staff_without_two_factor_reaches_nothing_else`; `test_same_totp_code_cannot_be_reused`; `test_recovery_code_works_once`; `test_two_factor_secret_is_encrypted_at_rest`; `test_command_never_accepts_password_as_argument`; `test_second_first_administrator_is_refused`; `test_support_cannot_add_platform_staff` (404); `test_last_administrator_cannot_be_removed`; `test_staff_reset_of_two_factor_needs_another_administrator` (audited, notifies the person).
+- [ ] **Step 1: Write failing tests:** `test_staff_without_two_factor_reaches_nothing_else`; `test_same_totp_code_cannot_be_reused`; `test_recovery_code_works_once`; `test_sixth_wrong_two_factor_code_is_refused_over_http`; `test_parallel_wrong_two_factor_codes_never_compare_more_than_five`; `test_two_factor_secret_is_encrypted_at_rest`; `test_command_never_accepts_password_as_argument`; `test_second_first_administrator_is_refused`; `test_support_cannot_add_platform_staff` (404); `test_last_administrator_cannot_be_removed`; `test_staff_reset_of_two_factor_needs_another_administrator` (audited, notifies the person).
 - [ ] **Step 2:** Run → FAIL.
-- [ ] **Step 3: Implement.** One person may be both patient and staff only with two accounts; an invitation to a patient's phone is refused with `phone_used_by_patient` shown to the inviting administrator only.
+- [ ] **Step 3: Implement.** One person may be both patient and staff only with two accounts; an invitation to a patient's phone is refused with `phone_used_by_patient` shown to the inviting administrator only. Invitation accept and two-factor verify do not carry `actor`; they call `Actor::run` with the user they authenticate. Wrong invitation, TOTP and recovery codes are counted as in Task 3: atomically and committed before the code is compared.
 - [ ] **Step 4:** Run → PASS. Commit.
 
 ### Task 6: Institutions, contracts and rates
@@ -223,9 +223,9 @@ public function test_database_itself_refuses_organization_without_contract() {
     $this->owner()->transaction(fn ($db) => $db->table('organizations')->insert($this->row()));
 }
 ```
-Also: `test_no_public_route_creates_an_organization`; `test_support_and_finance_cannot_create` (404); `test_rate_bounds_are_1_to_10000`; `test_missing_rate_reports_which_service_and_no_default_is_used`; `test_new_contract_keeps_old_rate_readable`; `test_overlapping_contracts_are_refused_by_database`; `test_manager_receives_invitation_after_commit_only`.
+Also: `test_no_public_route_creates_an_organization`; `test_support_and_finance_cannot_create` (404); `test_rate_bounds_are_1_to_10000`; `test_missing_rate_reports_which_service_and_no_default_is_used`; `test_new_contract_keeps_old_rate_readable`; `test_overlapping_contracts_are_refused_by_database`; `test_manager_receives_invitation_after_commit_only`; `test_invitation_whose_job_was_lost_can_be_sent_again`.
 - [ ] **Step 2:** Run → FAIL.
-- [ ] **Step 3: Implement.** A `DEFERRABLE INITIALLY DEFERRED` constraint trigger requires at least one contract with at least one rate per organization at commit. An exclusion constraint on `daterange(starts_on, ends_on, '[]')` prevents overlap. `administrator` writes; `administrator` and `finance` read; members are added in Task 7. Audit `organization_created`, `contract_replaced`, `organization_suspended`.
+- [ ] **Step 3: Implement.** A `DEFERRABLE INITIALLY DEFERRED` constraint trigger requires at least one contract with at least one rate per organization at commit. An exclusion constraint on `daterange(starts_on, ends_on, '[]')` prevents overlap. `administrator` writes; `administrator` and `finance` read; members are added in Task 7. A job lost after commit (queue down) leaves the organization saved and the manager uninvited, so an administrator can send the invitation again; the earlier code then stops working. Audit `organization_created`, `contract_replaced`, `organization_suspended`.
 - [ ] **Step 4:** Run → PASS. Commit.
 
 ### Task 7: Staff memberships and isolation
@@ -271,7 +271,7 @@ Also: `test_no_public_route_creates_an_organization`; `test_support_and_finance_
 
 - [ ] **Step 1: Write failing tests:** `test_patient_reads_own_record`; `test_doctor_without_consent_gets_404_and_a_denied_entry`; `test_doctor_with_consent_reads_and_an_allowed_entry_exists`; `test_consent_ending_between_two_reads_closes_the_second` (`record_closed`; Arabic message says the consent ended only if this doctor had one); `test_reception_manager_administrator_support_never_read_allergies`, also by raw SQL; `test_doctor_cannot_change_entry_written_by_patient`; `test_access_log_shows_doctor_and_institution_but_not_other_patients`; `test_if_audit_cannot_be_written_the_read_fails`.
 - [ ] **Step 2:** Run → FAIL.
-- [ ] **Step 3: Implement.** RLS on `allergies` repeats the rule independently of PHP. The access log is served by `app.my_access_log(before timestamptz, page_size int)`, bound to the current user's patient.
+- [ ] **Step 3: Implement.** RLS on `allergies` repeats the rule independently of PHP. The access log is served by `app.my_access_log(before timestamptz, page_size int)`, bound to the current user's patient. Validate ids from the route as UUIDs before they reach `Audit`: a malformed one is a plain 404, and its entry could not be saved. Never stream patient data or return it lazily: the response body is sent after `Actor::run` has ended.
 - [ ] **Step 4:** Run → PASS. Commit.
 
 ### Task 10: Audit copy and unusual-access alerts
@@ -280,9 +280,9 @@ Also: `test_no_public_route_creates_an_organization`; `test_support_and_finance_
 
 **Interfaces — Produces:** `php artisan audit:export` every 15 minutes, `php artisan audit:flag` every 5 minutes; disk `audit-archive`; `security_alerts(id, kind, actor_user_id, organization_id, window_start, count, seen_by, seen_at)`; `GET /admin/security-alerts`, `POST /admin/security-alerts/{id}/seen`; config `medova.audit.patients_per_hour = 30`.
 
-- [ ] **Step 1: Write failing tests:** `test_31_distinct_patients_in_an_hour_raise_one_alert` and 30 raise none; `test_31_reads_of_one_patient_raise_none`; `test_10_denied_reads_in_an_hour_raise_an_alert`; `test_export_resumes_without_gap_or_duplicate_after_a_failed_run`; `test_exported_file_is_encrypted_and_has_a_checksum`; `test_alert_contains_no_patient_identity`; `test_support_cannot_see_alerts`.
+- [ ] **Step 1: Write failing tests:** `test_31_distinct_patients_in_an_hour_raise_one_alert` and 30 raise none; `test_31_reads_of_one_patient_raise_none`; `test_10_denied_reads_in_an_hour_raise_an_alert`; `test_export_resumes_without_gap_or_duplicate_after_a_failed_run`; `test_entry_of_a_transaction_held_open_during_an_export_is_in_a_later_one` (a later entry that commits first is also exported exactly once); `test_exported_file_is_encrypted_and_has_a_checksum`; `test_alert_contains_no_patient_identity`; `test_support_cannot_see_alerts`.
 - [ ] **Step 2:** Run → FAIL.
-- [ ] **Step 3: Implement.** Export commits its position only after the archive write is confirmed, and leaves rows younger than one minute for the next run so late commits are not skipped. The archive key is separate from `APP_KEY`.
+- [ ] **Step 3: Implement.** Export commits its position only after the archive write is confirmed. So that late commits are not skipped however long they take, add `transaction_id xid8 not null` to `audit_logs`, set by the stamp trigger from `pg_current_xact_id()`; export only rows below `pg_snapshot_xmin(pg_current_snapshot())`, read in the same statement, ordered by `(transaction_id, id)`, with the last pair as position. Index that pair and drop the `audit_logs_export` index only if the alert queries do not need it. The archive key is separate from `APP_KEY`.
 - [ ] **Step 4:** Run → PASS. Commit.
 
 ### Task 11: Backup, restore drill and health
@@ -307,5 +307,5 @@ Also: `test_no_public_route_creates_an_organization`; `test_support_and_finance_
 - [ ] **Step 2:** Run; fix any gap in the owning module, not in the test's expectation. A changed expectation needs the spec line that justifies it.
 - [ ] **Step 3:** Add `test_every_definer_function_pins_search_path_and_is_not_public` and `test_every_table_with_patient_id_forces_rls` as catalog queries.
 - [ ] **Step 4: Write `incident.md`** in Arabic, one page: who decides, how to stop the service, how to end all sessions, how to preserve the audit copy, who informs patients and authorities. Names and legal deadlines stay marked as needing the owner and the lawyer.
-- [ ] **Step 5: Write `foundation-status-ar.md`:** what works, what was tested, what is not done (real SMS, hosting, off-server backup, legal opinion on the age of 16, the reassigned-phone risk in recovery).
+- [ ] **Step 5: Write `foundation-status-ar.md`:** what works, what was tested, what is not done (real SMS, hosting, off-server backup, legal opinion on the age of 16, the reassigned-phone risk in recovery), and the two known limits of the audit: `medova_app` can name any actor by SQL, and the owner can remove the triggers, so the off-server copy is the protection.
 - [ ] **Step 6:** From an empty clone: `docker compose up -d --wait`, migrate, full tests, Pint, drill, CI green. Then a whole-branch review before anything reaches `main`, which needs the owner's approval.
