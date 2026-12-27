@@ -4,7 +4,9 @@ namespace Tests\Feature\Accounts;
 
 use App\Modules\Accounts\User;
 use App\Modules\Shared\Actor;
+use Illuminate\Database\Events\QueryExecuted;
 use Illuminate\Database\QueryException;
+use Illuminate\Support\Facades\DB;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\Support\CommitsData;
 use Tests\Support\RegistersPatients;
@@ -132,6 +134,30 @@ class ContactsTest extends TestCase
         // Whichever came first ended what the other one relied on.
         $this->assertContains($results, [[204, 422], [401, 204]]);
         $this->assertSame($results[0] === 204 ? '+218910000002' : '+218910000001', $this->owner()->table('users')->value('phone'));
+    }
+
+    /** The same with the recovery always first: after the login of the request was checked, and its code was right. */
+    public function test_a_session_that_a_recovery_ended_during_the_request_changes_nothing(): void
+    {
+        $this->patient();
+        $thief = $this->login(['device_id' => self::NEW_DEVICE])->json('token');
+        $challenge = $this->addContact($thief, 'sms', '0910000002')->json('challenge_id');
+        $code = $this->sender->lastCode();
+        $recovery = $this->recover();
+        $recoveryCode = $this->sender->lastCode();
+        $recovered = null;
+        DB::listen(function (QueryExecuted $query) use (&$recovered, $recovery, $recoveryCode) {
+            if ($recovered === null && str_contains($query->sql, 'remove_verification_code')) {
+                $recovered = 0;
+                $recovered = $this->completeRecovery($recovery, $recoveryCode)->status();
+            }
+        });
+
+        $this->confirmContact($thief, $challenge, $code)->assertStatus(401)->assertJsonPath('error.code', 'unauthenticated');
+
+        $this->assertSame(204, $recovered);
+        $this->assertSame('+218910000001', $this->owner()->table('users')->value('phone'));
+        $this->assertSame([], $this->audit('contact%'));
     }
 
     public function test_wrong_passwords_are_counted(): void

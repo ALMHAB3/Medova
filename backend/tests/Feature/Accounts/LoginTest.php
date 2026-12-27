@@ -8,6 +8,8 @@ use App\Modules\Accounts\User;
 use App\Modules\Shared\Actor;
 use Illuminate\Contracts\Hashing\Hasher;
 use Illuminate\Database\QueryException;
+use Illuminate\Encryption\Encrypter;
+use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Redis;
@@ -124,6 +126,11 @@ class LoginTest extends TestCase
         }
         $this->assertCount(2, $this->takeNotices());
 
+        // Another account has a limit of its own.
+        $this->patient(['username' => 'other_user', 'phone' => '0910000002']);
+        $this->login(['login' => '0910000002', 'device_id' => self::NEW_DEVICE])->assertOk();
+        $this->assertSame([['sms', '+218910000002', 'new_device']], $this->takeNotices());
+
         // Another kind of notice still arrives.
         $this->changePassword($token)->assertNoContent();
         $this->assertCount(1, $this->takeNotices());
@@ -231,9 +238,41 @@ class LoginTest extends TestCase
         foreach (range(1, 3) as $i) {
             $this->login(['login' => "092000000$i"])->assertStatus(401);
         }
-        $this->login()->assertStatus(429);
+        $this->login(['device_id' => self::NEW_DEVICE])->assertStatus(429);
         $this->withServerVariables(['REMOTE_ADDR' => '203.0.113.7']);
-        $this->login()->assertOk();
+        $this->login(['device_id' => self::NEW_DEVICE])->assertOk();
+    }
+
+    /** Many customers of a mobile network share one address, and any of them could fill its counter. */
+    public function test_failures_from_the_same_address_do_not_lock_out_a_known_device(): void
+    {
+        config(['medova.limits.auth_requests_per_client_per_minute' => 1000]);
+        $token = $this->patient();
+        for ($i = 0; $i < 50; $i++) {
+            $this->login(['login' => sprintf('09200000%02d', $i)])->assertStatus(401);
+        }
+        $this->login(['login' => '0920000099'])->assertStatus(429);
+
+        $token = $this->login()->assertOk()->json('token');
+        $this->addContact($token, 'email', 'new@example.com')->assertStatus(202);
+        $this->changePassword($token)->assertNoContent();
+
+        // Nor do its own failures count against the others there.
+        config(['medova.limits.password_failures_per_client_per_15_minutes' => 51]);
+        $this->login(['password' => 'wrong'])->assertStatus(401);
+        $this->login(['login' => '0920000098'])->assertStatus(401);
+        $this->login(['login' => '0920000097'])->assertStatus(429);
+    }
+
+    public function test_every_spelling_of_a_phone_shares_one_counter(): void
+    {
+        config(['medova.limits.password_failures_per_account_per_15_minutes' => 3]);
+        $this->patient();
+
+        foreach (['0910000001', '+218 91-000-0001', '٠٠٢١٨٩١٠٠٠٠٠٠١'] as $login) {
+            $this->login(['login' => $login, 'password' => 'wrong', 'device_id' => self::NEW_DEVICE])->assertStatus(401);
+        }
+        $this->login(['login' => '910000001', 'device_id' => self::NEW_DEVICE])->assertStatus(429);
     }
 
     public function test_successful_logins_are_not_counted(): void
@@ -247,6 +286,12 @@ class LoginTest extends TestCase
         }
         $this->login(['password' => 'wrong'])->assertStatus(401);
         $this->login()->assertStatus(429);
+
+        // The same for the counter of the client, which only unknown devices use.
+        $this->withServerVariables(['REMOTE_ADDR' => '203.0.113.7']);
+        foreach (range(2, 5) as $i) {
+            $this->login(['device_id' => "01900000-0000-4000-8000-00000000000$i"])->assertOk();
+        }
     }
 
     public function test_parallel_wrong_passwords_never_compare_more_than_ten(): void
@@ -295,6 +340,16 @@ class LoginTest extends TestCase
         ] as $forbidden) {
             $this->assertThrows(fn () => Actor::run($a, null, $forbidden), fn (QueryException $e) => $e->getCode() === '42501');
         }
+    }
+
+    /** A plain hash of an id that a client shows elsewhere could be recognised. */
+    public function test_the_device_hash_depends_on_the_key(): void
+    {
+        $hash = KnownDevices::hash(self::REGISTERED);
+        $this->assertSame($hash, KnownDevices::hash(strtoupper(self::REGISTERED)));
+
+        Crypt::swap(new Encrypter(random_bytes(32), 'AES-256-CBC'));
+        $this->assertNotSame($hash, KnownDevices::hash(self::REGISTERED));
     }
 
     public function test_the_same_device_is_seen_again(): void

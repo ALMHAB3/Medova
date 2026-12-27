@@ -171,6 +171,35 @@ class SessionsTest extends TestCase
         $this->changePassword($second)->assertNoContent();
     }
 
+    public function test_a_wrong_password_of_a_signed_in_user_is_audited(): void
+    {
+        $token = $this->patient();
+
+        $this->changePassword($token, 'wrong')->assertStatus(422);
+        $this->addContact($token, 'email', 'new@example.com', 'wrong')->assertStatus(422);
+
+        $this->assertSame(array_fill(0, 2, ['denied', 'password_check_failed', $this->userId(), null]), $this->audit('password%'));
+    }
+
+    /** Laravel trims every field but those it knows as passwords. */
+    public function test_spaces_around_a_password_count_everywhere(): void
+    {
+        [$first, $second, $third] = ['  the first secret ', ' the second secret  ', "\tthe third secret "];
+        $token = $this->patient(['password' => $first]);
+        $this->changePassword($token, trim($first), $second)->assertJsonPath('error.code', 'wrong_password');
+
+        $this->changePassword($token, $first, $second)->assertNoContent();
+        $this->login(['password' => trim($second)])->assertStatus(401);
+        $token = $this->login(['password' => $second])->assertOk()->json('token');
+        $this->addContact($token, 'email', 'new@example.com', trim($second))->assertStatus(422);
+        $this->addContact($token, 'email', 'new@example.com', $second)->assertStatus(202);
+
+        $this->completeRecovery($this->recover(), password: $third)->assertNoContent();
+        $this->login(['password' => trim($third)])->assertStatus(401);
+        $token = $this->login(['password' => $third])->assertOk()->json('token');
+        $this->changePassword($token, $third)->assertNoContent();
+    }
+
     #[TestWith(['too short'])]
     #[TestWith(['my TEST_user 1'])]
     #[TestWith(['abc0910000001'])]

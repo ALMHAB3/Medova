@@ -3,7 +3,9 @@
 namespace Tests\Feature\Accounts;
 
 use App\Modules\Accounts\SendRecoveryCode;
+use Illuminate\Foundation\Http\Events\RequestHandled;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Hash;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Queue;
@@ -154,6 +156,22 @@ class RecoveryTest extends TestCase
 
         $this->assertSame(array_fill(0, 5, ['denied', 'recovery_failed', null, $this->userId()]), $this->audit('recovery%'));
         $this->assertSignedIn($token);
+    }
+
+    /** The time it takes would otherwise tell that the account exists. */
+    public function test_a_wrong_code_is_audited_only_after_the_response(): void
+    {
+        $this->patient();
+        $challenge = $this->recover();
+        $during = null;
+        Event::listen(RequestHandled::class, function () use (&$during) {
+            $during = $this->audit('recovery%');
+        });
+
+        $this->completeRecovery($challenge, $this->wrongCode())->assertStatus(422);
+
+        $this->assertSame([], $during);
+        $this->assertCount(1, $this->audit('recovery%'));
     }
 
     public function test_parallel_wrong_recovery_codes_never_compare_more_than_five(): void

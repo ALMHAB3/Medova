@@ -27,7 +27,7 @@ final class PasswordChange
     /** Failures count together with those of a login from the same device. */
     public static function confirmCurrent(User $user, string $password): void
     {
-        if (! Passwords::check($user, $password, Login::deviceCounter($user, $user->currentAccessToken()->name))) {
+        if (! Passwords::checkFromKnownDevice($user, $password, $user->currentAccessToken()->name)) {
             Audit::denied('password_check_failed', null, 'wrong_password');
 
             throw new ApiError('wrong_password', 'كلمة المرور الحالية غير صحيحة.', 422);

@@ -32,6 +32,9 @@ return Application::configure(basePath: dirname(__DIR__))
         $middleware->group('signed-in', ['auth:sanctum', 'actor']);
         $middleware->api(append: ['signed-in']);
 
+        // Spaces belong to a password. Laravel spares the fields named password, but not these.
+        $middleware->trimStrings(except: ['current', 'new']);
+
         // There is no login page to redirect to: a guest gets the 401 error.
         $middleware->redirectGuestsTo(fn () => null);
     })

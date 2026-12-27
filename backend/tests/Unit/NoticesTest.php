@@ -17,4 +17,13 @@ class NoticesTest extends TestCase
             $this->assertDoesNotMatchRegularExpression('/[:a-z0-9]/i', $text);
         }
     }
+
+    /** Whoever added a contact of their own can recover through it, so a new password alone does not stop them. */
+    public function test_the_notices_of_a_contact_send_the_owner_to_support(): void
+    {
+        foreach (['phone_confirmed', 'phone_changed', 'email_confirmed', 'email_changed'] as $kind) {
+            $this->assertStringContainsString('الدعم الآن', trans("notices.$kind"));
+        }
+        $this->assertStringContainsString('فغيّر كلمة المرور ثم تواصل مع الدعم الآن', trans('notices.email_confirmed'));
+    }
 }

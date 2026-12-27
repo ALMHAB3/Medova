@@ -10,7 +10,7 @@ use Illuminate\Database\UniqueConstraintViolationException;
 /** Confirms the phone or email of a signed-in user, or replaces it. */
 final class Contacts
 {
-    /** Of its own, so that nobody else can use up its sends. */
+    /** Of its own, so that public requests cannot use up its sends. */
     private const PURPOSE = 'contact';
 
     public function __construct(private readonly VerificationCodes $codes) {}

@@ -36,17 +36,40 @@ final class Passwords
     }
 
     /**
-     * Counts a failure before it compares, and takes it back if the password is right, so that parallel guesses
-     * cannot exceed the limit. Without a user or a password it compares with a hash that nothing fits, which costs the same.
+     * For a login from a device that the account does not know. Without a user or a password it compares with a hash
+     * that nothing fits, which costs the same.
      *
-     * @param  string  $whom  whose failures are counted together
+     * @param  string  $login  whose failures are counted together, whether or not it is an account
      */
-    public static function check(?User $user, string $password, string $whom): bool
+    public static function check(?User $user, string $password, string $login): bool
     {
-        $giveBack = RateLimit::take([
-            ['password-failures', $whom, config('medova.limits.password_failures_per_account_per_15_minutes'), 900],
+        return self::compare($user, $password, [
+            ['password-failures', "login:$login", config('medova.limits.password_failures_per_account_per_15_minutes'), 900],
             ['password-failures-by', ClientKey::current() ?? 'unknown', config('medova.limits.password_failures_per_client_per_15_minutes'), 900],
         ]);
+    }
+
+    /**
+     * For a device that has logged in before, signed in or not. It has a counter of its own, which starts again when
+     * the password has changed, and no limit of the client's: guesses by others, who may share its address, must not
+     * lock out the owner.
+     */
+    public static function checkFromKnownDevice(User $user, string $password, string $deviceHash): bool
+    {
+        return self::compare($user, $password, [
+            ['password-failures', "device:$user->id:$deviceHash:{$user->credentialsHash()}", config('medova.limits.password_failures_per_account_per_15_minutes'), 900],
+        ]);
+    }
+
+    /**
+     * Counts a failure before it compares, and takes it back if the password is right, so that parallel guesses
+     * cannot exceed the limits.
+     *
+     * @param  list<array{string, string, int, int}>  $limits
+     */
+    private static function compare(?User $user, string $password, array $limits): bool
+    {
+        $giveBack = RateLimit::take($limits);
 
         if (! Hash::check($password, $user->password ?? self::impossibleHash())) {
             return false;

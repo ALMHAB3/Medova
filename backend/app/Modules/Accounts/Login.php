@@ -15,12 +15,16 @@ final class Login
         [$channel, $to] = Contact::fromLogin($login);
         $user = User::findByVerified($channel, $to);
 
-        // Guesses from elsewhere fill the counter of the login, and must not lock out a device that has logged in
+        // Guesses from elsewhere fill the counters of the login and the client, and must not lock out a device that has logged in
         // before. Only someone who holds that device's id could notice the difference.
         $userId = $user->id ?? (string) Str::uuid7();
         $known = Actor::run($userId, null, fn () => KnownDevices::has($userId, $deviceId));
 
-        if (! Passwords::check($user, $password, $known ? self::deviceCounter($user, KnownDevices::hash($deviceId)) : "login:$channel:$to")) {
+        $right = $known
+            ? Passwords::checkFromKnownDevice($user, $password, KnownDevices::hash($deviceId))
+            : Passwords::check($user, $password, "$channel:$to");
+
+        if (! $right) {
             Actor::run(null, null, fn () => Audit::denied('login_failed', null, 'invalid_login', $user ? 'user' : null, $user?->id));
 
             throw self::invalid();
@@ -50,12 +54,6 @@ final class Login
         }
 
         return Sessions::start($user, $deviceId);
-    }
-
-    /** One counter for all wrong passwords from a known device. It starts again when the password has changed. */
-    public static function deviceCounter(User $user, string $deviceHash): string
-    {
-        return "device:$user->id:$deviceHash:{$user->credentialsHash()}";
     }
 
     private static function invalid(): ApiError
