@@ -42,7 +42,7 @@ class PlatformRoleTest extends TestCase
             }
         }
 
-        $this->assertSame(15, $routes);
+        $this->assertSame(16, $routes);
         $this->assertSame(1, $this->owner()->table('users')->count());
         $this->assertSame(array_fill(0, $routes, ['denied', 'platform_administration_refused', $id, null]), $this->audit('platform%'));
     }
