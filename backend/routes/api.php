@@ -13,6 +13,8 @@ use App\Modules\Organizations\OwnOrganizationController;
 use App\Modules\Organizations\StaffController;
 use App\Modules\Organizations\StaffMembership;
 use App\Modules\Platform\PlatformStaffController;
+use App\Modules\Records\DoctorConsentController;
+use App\Modules\Records\PatientConsentController;
 use App\Modules\Shared\Http\LimitPublicRequests;
 use Illuminate\Support\Facades\Route;
 
@@ -47,6 +49,14 @@ Route::group(['accounts' => ['patient', 'staff']], function () {
 
 Route::group(['accounts' => ['patient']], function () {
     Route::get('/me', [ProfileController::class, 'show']);
+
+    Route::prefix('/me')->whereUuid(['consentRequest', 'consent'])->group(function () {
+        Route::get('/consent-requests', [PatientConsentController::class, 'requests']);
+        Route::post('/consent-requests/{consentRequest}/approve', [PatientConsentController::class, 'approve']);
+        Route::post('/consent-requests/{consentRequest}/decline', [PatientConsentController::class, 'decline']);
+        Route::get('/consents', [PatientConsentController::class, 'consents']);
+        Route::delete('/consents/{consent}', [PatientConsentController::class, 'revoke']);
+    });
 });
 
 Route::group(['accounts' => ['staff']], function () {
@@ -62,7 +72,7 @@ Route::group(['accounts' => ['staff']], function () {
     Route::patch('/auth/profile', [OwnMembershipController::class, 'rename']);
 
     // In the institution that X-Organization-Id names. Each route here says which of its roles it is for.
-    Route::prefix('/organization')->whereUuid(['branch', 'membership'])->group(function () {
+    Route::prefix('/organization')->whereUuid(['branch', 'membership', 'consentRequest'])->group(function () {
         Route::get('/', [OwnOrganizationController::class, 'show'])->middleware('organization-role:'.implode(',', StaffMembership::ROLES));
 
         Route::middleware('organization-role:manager')->group(function () {
@@ -73,6 +83,11 @@ Route::group(['accounts' => ['staff']], function () {
             Route::post('/staff', [StaffController::class, 'store']);
             Route::delete('/staff/{membership}', [StaffController::class, 'destroy']);
             Route::post('/staff/{membership}/invitation', [StaffController::class, 'invite']);
+        });
+
+        Route::middleware('organization-role:doctor')->group(function () {
+            Route::post('/consent-requests', [DoctorConsentController::class, 'store']);
+            Route::get('/consent-requests/{consentRequest}', [DoctorConsentController::class, 'show']);
         });
     });
 

@@ -2,6 +2,7 @@
 
 namespace Tests\Unit;
 
+use App\Modules\Shared\ApiError;
 use App\Modules\Shared\FileNumber;
 use PHPUnit\Framework\TestCase;
 
@@ -38,6 +39,25 @@ class FileNumberTest extends TestCase
     {
         foreach (['', '1234567897', 'mdv-1234567897', 'MDV-123456789', "MDV-1234567897\n", 'MDV-12345678970'] as $number) {
             $this->assertFalse(FileNumber::isValid($number), $number);
+        }
+    }
+
+    public function test_ways_of_typing_are_one_number(): void
+    {
+        foreach (['MDV-1234567897', 'mdv1234567897', ' MDV 123-456 7897 ', '1234567897', 'MDV-١٢٣٤٥٦٧٨٩٧', "\u{200F}MDV–۱۲۳۴۵۶۷۸۹۷"] as $typed) {
+            $this->assertSame('MDV-1234567897', FileNumber::normalize($typed), $typed);
+        }
+    }
+
+    public function test_a_mistyped_number_is_refused(): void
+    {
+        foreach (['', 'MDV', '1234567898', '123456789', '12345678970', 'ABC-1234567897', 'MDV-MDV-1234567897'] as $typed) {
+            try {
+                FileNumber::normalize($typed);
+                $this->fail($typed);
+            } catch (ApiError $e) {
+                $this->assertSame(['invalid_file_number', 422], [$e->errorCode, $e->status]);
+            }
         }
     }
 }

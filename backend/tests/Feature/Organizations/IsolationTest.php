@@ -5,6 +5,7 @@ namespace Tests\Feature\Organizations;
 use App\Modules\Organizations\Contract;
 use App\Modules\Organizations\RequireOrganizationRole;
 use App\Modules\Shared\Actor;
+use App\Modules\Shared\FileNumber;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Route;
@@ -201,6 +202,21 @@ class IsolationTest extends TestCase
 
                 return $own($organization);
             },
+            'consent_requests' => $request = function (string $organization) use ($own) {
+                $doctor = Actors::member($organization, 'doctor');
+                Actor::run($doctor, $organization, fn () => DB::select('select * from app.request_consent(?, ?)', [FileNumber::generate(), str_repeat('a', 64)]));
+
+                return $own($organization);
+            },
+            'consents' => function (string $organization) use ($own, $request) {
+                $request($organization);
+                $patient = Actors::patient()->id;
+                $patient = Actor::run($patient, null, fn () => DB::table('patients')->value('id'));
+                $this->owner()->insert('insert into consents (request_id, patient_id, membership_id, doctor_user_id, organization_id, granted_at, expires_at)
+                    select id, ?, membership_id, doctor_user_id, organization_id, now(), now() + interval \'24 hours\' from consent_requests where organization_id = ? limit 1', [$patient, $organization]);
+
+                return $own($organization);
+            },
         ];
     }
 
@@ -280,6 +296,8 @@ class IsolationTest extends TestCase
             'POST staff' => 'manager',
             'DELETE staff/{membership}' => 'manager',
             'POST staff/{membership}/invitation' => 'manager',
+            'POST consent-requests' => 'doctor',
+            'GET consent-requests/{consentRequest}' => 'doctor',
         ], $roles);
     }
 

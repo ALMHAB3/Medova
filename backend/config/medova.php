@@ -21,5 +21,8 @@ return [
         'institution_notices_per_account_per_hour' => 10, // Over all institutions. Notices about security do not count.
         'staff_invitations_per_inviter_per_hour' => 30,
         'staff_invitations_per_organization_per_hour' => 60, // Whoever its manager is.
+        'consent_requests_per_doctor_per_hour' => 20, // In all institutions together.
+        'consent_requests_per_file_number_per_hour' => 5, // By all doctors together, whether somebody has the number or not.
+        'mistyped_file_numbers_per_doctor_per_hour' => 20,
     ],
 ];

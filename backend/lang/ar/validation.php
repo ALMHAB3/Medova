@@ -194,6 +194,7 @@ return [
         'contract.ends_on' => 'تاريخ نهاية العقد',
         'corrects' => 'العقد المراد تصحيحه',
         'reason' => 'السبب',
+        'file_number' => 'رقم الملف',
         'before' => 'موضع الصفحة',
         'services' => ['consultation' => 'الكشف', 'laboratory' => 'المختبر', 'pharmacy' => 'الصيدلية', 'follow_up' => 'المراجعة'],
     ],

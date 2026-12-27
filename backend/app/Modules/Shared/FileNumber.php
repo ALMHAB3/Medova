@@ -17,6 +17,14 @@ final class FileNumber
         return preg_match('/^MDV-[0-9]{10}$/D', $number) === 1 && self::sum(substr($number, 4)) % 10 === 0;
     }
 
+    /** However it was typed: Arabic digits, spaces, hyphens, small letters, or without MDV. */
+    public static function normalize(string $typed): string
+    {
+        $number = preg_replace(['/[\p{Z}\p{Cf}\p{Pd}\s]+/u', '/^(MDV)?/i'], ['', 'MDV-'], Digits::toAscii($typed));
+
+        return self::isValid($number) ? $number : throw new ApiError('invalid_file_number', 'رقم الملف غير صحيح. راجع أرقامه مع المريض.', 422);
+    }
+
     private static function sum(string $digits): int
     {
         $sum = 0;
