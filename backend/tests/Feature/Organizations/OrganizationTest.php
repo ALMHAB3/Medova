@@ -76,8 +76,8 @@ class OrganizationTest extends TestCase
         $this->assertNothingAdded();
 
         foreach (Route::getRoutes() as $route) {
-            if (str_contains($route->uri(), 'organizations')) {
-                $this->assertContains($route->methods() === ['POST'] ? 'platform-role:administrator' : 'platform-role:administrator,finance', $route->gatherMiddleware(), $route->uri());
+            if (str_contains($route->uri(), 'admin/organizations')) {
+                $this->assertContains($route->methods() === ['POST'] || str_ends_with($route->uri(), 'staff') ? 'platform-role:administrator' : 'platform-role:administrator,finance', $route->gatherMiddleware(), $route->uri());
             }
         }
     }

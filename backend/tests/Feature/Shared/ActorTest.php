@@ -78,6 +78,34 @@ class ActorTest extends TestCase
         ];
     }
 
+    /** For a request, which checks in the transaction that the user works there. */
+    public function test_an_actor_can_enter_one_organization_until_the_work_ends(): void
+    {
+        $denied = null;
+        Actor::run(self::A, null, function () use (&$denied) {
+            $this->assertThrows(fn () => Actor::organizationId(), LogicException::class);
+            Actor::enterOrganization(strtoupper(self::B));
+            $this->assertSame([[self::A, self::B], self::B], [$this->context(), Actor::organizationId()]);
+            Actor::run(self::A, self::B, fn () => $this->assertSame([self::A, self::B], $this->context()));
+            $this->assertThrows(fn () => Actor::run(self::A, null, fn () => null), LogicException::class);
+            $this->assertThrows(fn () => Actor::enterOrganization(self::A), LogicException::class);
+            Actor::afterwards(function () use (&$denied) {
+                $denied = $this->context();
+            }, fn () => null);
+        });
+
+        $this->assertSame([self::A, self::B], $denied);
+        $this->assertSame([null, null], $this->context());
+        $this->assertThrows(fn () => Actor::enterOrganization(self::B), LogicException::class);
+        // Undone by a rollback to before it, it would be an institution only in PHP.
+        $this->assertThrows(fn () => Actor::run(self::A, null, function () {
+            rescue(fn () => DB::transaction(function () {
+                Actor::enterOrganization(self::B);
+                throw new RuntimeException;
+            }), report: false);
+        }), LogicException::class);
+    }
+
     public function test_nested_same_actor_shares_the_transaction(): void
     {
         $transaction = fn () => DB::selectOne('select pg_current_xact_id()::text as id')->id;

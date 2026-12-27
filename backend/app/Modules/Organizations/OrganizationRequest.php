@@ -13,11 +13,7 @@ final class OrganizationRequest extends ContractRequest
     {
         parent::prepareForValidation();
 
-        foreach (['name', 'city'] as $field) {
-            if (is_string($this->input($field))) {
-                $this->merge([$field => PlainText::normalize($this->input($field))]);
-            }
-        }
+        PlainText::normalizeInput($this, 'name', 'city');
     }
 
     public function rules(): array
@@ -25,12 +21,11 @@ final class OrganizationRequest extends ContractRequest
         $rules = parent::rules();
         $rules['contract.ends_on'][] = 'after_or_equal:'.Contract::day();
         unset($rules['corrects']);
-        $text = ['bail', 'required', 'string', 'min:2', 'regex:/^(?=.*\p{L})\P{C}+$/Du'];
 
         return [
-            'name' => [...$text, 'max:120'],
+            'name' => PlainText::nameRules(120),
             'type' => ['bail', 'required', 'string', Rule::in(array_keys(CommissionRate::SERVICES))],
-            'city' => [...$text, 'max:60'],
+            'city' => PlainText::nameRules(60),
             'manager_phone' => ['bail', 'required', ...Contact::rules('sms')],
             'confirm_duplicate' => ['boolean:strict'],
         ] + $rules;

@@ -2,6 +2,7 @@
 
 namespace App\Modules\Shared;
 
+use Illuminate\Http\Request;
 use Normalizer;
 
 /** A short text that people compare, such as the name of an institution. */
@@ -13,5 +14,21 @@ final class PlainText
         $text = preg_replace(['/[\x{0640}\x{034F}\x{FE00}-\x{FE0F}\p{Cf}]+/u', '/[\p{Z}\s]+/u'], ['', ' '], Normalizer::normalize($text, Normalizer::FORM_KC));
 
         return trim(Normalizer::normalize($text, Normalizer::FORM_C)); // Again: a mark may now follow its letter.
+    }
+
+    /** Before validation. What is not a text stays as it is, for the rules to refuse. */
+    public static function normalizeInput(Request $request, string ...$fields): void
+    {
+        foreach ($fields as $field) {
+            if (is_string($request->input($field))) {
+                $request->merge([$field => self::normalize($request->input($field))]);
+            }
+        }
+    }
+
+    /** @return list<string> for the name of a place or an institution: at least one letter, and nothing invisible */
+    public static function nameRules(int $max): array
+    {
+        return ['bail', 'required', 'string', 'min:2', 'regex:/^(?=.*\p{L})\P{C}+$/Du', "max:$max"];
     }
 }

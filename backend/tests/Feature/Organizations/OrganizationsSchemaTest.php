@@ -28,20 +28,22 @@ class OrganizationsSchemaTest extends TestCase
             select c.relname || ' ' || a.privilege_type as p, string_agg(t.attname, ',' order by t.attnum) as columns
             from pg_class c left join pg_attribute t on t.attrelid = c.oid and t.attacl is not null,
                 aclexplode(coalesce(t.attacl, c.relacl)) a
-            where c.oid in ('app.organizations'::regclass, 'app.institution_contracts'::regclass, 'app.commission_rates'::regclass, 'app.staff_memberships'::regclass)
+            where c.oid in ('app.organizations'::regclass, 'app.institution_contracts'::regclass, 'app.commission_rates'::regclass, 'app.staff_memberships'::regclass, 'app.branches'::regclass)
                 and a.grantee in (0, 'medova_app'::regrole)
             group by 1 order by 1
             SQL);
         $this->assertSame([
+            'branches INSERT' => 'organization_id,name',
+            'branches UPDATE' => 'name',
             'commission_rates INSERT' => 'contract_id,service_type,rate_bps',
             'institution_contracts INSERT' => 'organization_id,reference,signed_on,starts_on,ends_on',
             'institution_contracts UPDATE' => 'ends_on,voided_at',
             'organizations INSERT' => 'name,type,city',
             'organizations UPDATE' => 'status,suspension_reason',
-            'staff_memberships INSERT' => 'organization_id,user_id,role',
+            'staff_memberships INSERT' => 'organization_id,user_id,role,branch_id,full_name',
             'staff_memberships UPDATE' => 'ended_at',
         ], array_column($rights, 'columns', 'p'));
-        foreach (['organizations', 'institution_contracts', 'commission_rates', 'staff_memberships'] as $table) {
+        foreach (['organizations', 'institution_contracts', 'commission_rates', 'staff_memberships', 'branches'] as $table) {
             $this->assertSame([true, false, false], array_map(fn (string $right) => $this->owner()->scalar("select has_table_privilege('medova_app', 'app.$table', ?)", [$right]), ['select', 'delete', 'truncate']));
         }
     }
@@ -240,7 +242,7 @@ class OrganizationsSchemaTest extends TestCase
         $this->assertState('23514', fn () => $this->owner()->table('staff_memberships')->delete(), 'an organization needs a manager');
         $this->assertState('23505', fn () => $this->managerRow($this->owner(), $id));
         $this->patient();
-        $this->assertState('23503', fn () => $this->owner()->table('staff_memberships')->insert(['organization_id' => $id, 'user_id' => $this->userId(), 'role' => 'doctor']));
+        $this->assertState('23503', fn () => $this->owner()->table('staff_memberships')->insert(['organization_id' => $id, 'user_id' => $this->userId(), 'role' => 'doctor', 'full_name' => 'xx']));
     }
 
     public function test_only_administrators_write_and_only_they_and_finance_read(): void

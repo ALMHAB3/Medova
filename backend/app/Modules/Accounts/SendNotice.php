@@ -16,10 +16,10 @@ final class SendNotice implements ShouldBeEncrypted, ShouldQueue
     /** @var list<int> */
     public array $backoff = [60, 300, 900];
 
-    public function __construct(private readonly string $channel, private readonly string $to, private readonly string $notice, private readonly string $account) {}
+    public function __construct(private readonly string $channel, private readonly string $to, private readonly string $notice, private readonly string $account, private readonly ?string $organization = null) {}
 
     public function handle(Delivery $delivery): void
     {
-        $delivery->notice($this->channel, $this->to, $this->notice, $this->account);
+        $delivery->notice($this->channel, $this->to, $this->notice, $this->account, $this->organization);
     }
 }

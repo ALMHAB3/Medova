@@ -65,7 +65,7 @@ class TwoFactorTest extends TestCase
         foreach (Route::getRoutes() as $route) {
             $this->assertSame(match (true) {
                 str_starts_with($route->uri(), 'api/v1/me') => ['patient'],
-                str_starts_with($route->uri(), 'api/v1/admin') => ['staff'],
+                str_starts_with($route->uri(), 'api/v1/admin'), str_starts_with($route->uri(), 'api/v1/organization') => ['staff'],
                 default => $route->getAction('accounts'),
             }, $route->getAction('accounts'), $route->uri());
         }

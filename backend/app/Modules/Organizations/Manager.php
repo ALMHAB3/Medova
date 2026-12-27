@@ -7,8 +7,7 @@ use App\Modules\Accounts\Invitations;
 use App\Modules\Accounts\User;
 use App\Modules\Shared\ApiError;
 use App\Modules\Shared\Audit;
-use Illuminate\Database\Query\Builder;
-use Illuminate\Support\Facades\DB;
+use Illuminate\Database\Eloquent\Builder;
 
 /** The one manager of an institution, whom only an administrator appoints. Inside Actor::run. */
 final class Manager
@@ -43,7 +42,7 @@ final class Manager
 
     private static function save(string $organizationId, User $person): void
     {
-        DB::table('staff_memberships')->insert(['organization_id' => $organizationId, 'user_id' => $person->id, 'role' => 'manager']);
+        StaffMembership::add($organizationId, $person, 'manager');
 
         if ($person->isActive()) {
             AccountNotices::securityChanged($person, 'manager_appointed');
@@ -52,8 +51,9 @@ final class Manager
         }
     }
 
+    /** @return Builder<StaffMembership> */
     private static function active(string $organizationId): Builder
     {
-        return DB::table('staff_memberships')->where('organization_id', $organizationId)->where('role', 'manager')->whereNull('ended_at');
+        return StaffMembership::active($organizationId)->where('role', 'manager');
     }
 }

@@ -1,7 +1,7 @@
 <?php
 
-// The text of every message without a code: AccountNotices::text fills in which account it is about. Nothing personal
-// is added: whoever holds the phone now may be someone else.
+// The text of every message without a code: AccountNotices::text fills in which account it is about and, where
+// someone's work in an institution changes, its name. Nothing personal is added: whoever holds the phone now may be someone else.
 return [
     'account_exists' => 'حاول شخص استخدام رقمك أو بريدك في حساب آخر في مدوفا، وهو مؤكد في :account الخاص بك. إن كنت أنت، فسجّل الدخول إلى حسابك. وإلا فتجاهل هذه الرسالة.',
     'new_device' => 'تم الدخول إلى :account في مدوفا من جهاز جديد. إن لم تكن أنت، فغيّر كلمة المرور الآن.',
@@ -18,5 +18,7 @@ return [
     'platform_role_granted' => 'أضاف مدير المنصة صلاحية جديدة إلى :account في مدوفا. إن لم تتوقع ذلك، فتواصل مع الدعم الآن.',
     'manager_appointed' => 'أضافت إدارة مدوفا إلى :account دور مدير مؤسسة. إن لم تتوقع ذلك، فتواصل مع الدعم الآن.',
     'manager_role_ended' => 'انتهى دور مدير مؤسسة في :account في مدوفا. حسابك باقٍ كما هو. إن لم تتوقع ذلك، فتواصل مع الدعم.',
+    'staff_added' => 'أضافتك «:organization» إلى طاقمها، ويعمل ذلك من :account في مدوفا. إن كنت لا تعمل فيها، فسجّل الدخول وغادرها من قائمة مؤسساتك.',
+    'staff_role_ended' => 'أنهت «:organization» دورًا لك فيها، من :account في مدوفا. حسابك باقٍ كما هو. إن لم تتوقع ذلك، فتواصل مع إدارة المؤسسة.',
     'administrator_restored' => 'تم من خادم مدوفا تعيين كلمة مرور جديدة لـ:account وإلغاء تطبيق التحقق، وأُغلقت كل الجلسات. إن لم تكن أنت، فتواصل مع من يدير الخادم الآن.',
 ];

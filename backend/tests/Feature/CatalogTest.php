@@ -39,4 +39,25 @@ class CatalogTest extends TestCase
             $this->assertFalse($function->public, $function->proname);
         }
     }
+
+    /** What belongs to an institution is closed to all others, and the setting that names it grants nothing by itself. */
+    public function test_every_table_with_organization_id_forces_rls(): void
+    {
+        $tables = $this->owner()->select(<<<'SQL'
+            select relname, relrowsecurity and relforcerowsecurity as forced from pg_class join pg_attribute on attrelid = pg_class.oid
+            where relnamespace = 'app'::regnamespace and relkind in ('r', 'p') and attname = 'organization_id' and not attisdropped
+            SQL);
+
+        $this->assertContains('staff_memberships', array_column($tables, 'relname'));
+        foreach ($tables as $table) {
+            $this->assertTrue($table->forced, $table->relname);
+        }
+
+        $policies = $this->owner()->select("select tablename, policyname, coalesce(qual, '') || ' ' || coalesce(with_check, '') as rule from pg_policies where schemaname = 'app'");
+        $using = array_filter($policies, fn ($policy) => str_contains($policy->rule, 'current_organization_id'));
+        $this->assertNotEmpty($using);
+        foreach ($using as $policy) {
+            $this->assertStringContainsString('has_organization_role', $policy->rule, "$policy->tablename: $policy->policyname");
+        }
+    }
 }

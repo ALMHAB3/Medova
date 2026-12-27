@@ -8,6 +8,10 @@ use App\Modules\Accounts\RegistrationController;
 use App\Modules\Accounts\SessionController;
 use App\Modules\Accounts\TwoFactorController;
 use App\Modules\Organizations\OrganizationController;
+use App\Modules\Organizations\OwnMembershipController;
+use App\Modules\Organizations\OwnOrganizationController;
+use App\Modules\Organizations\StaffController;
+use App\Modules\Organizations\StaffMembership;
 use App\Modules\Platform\PlatformStaffController;
 use App\Modules\Shared\Http\LimitPublicRequests;
 use Illuminate\Support\Facades\Route;
@@ -52,11 +56,32 @@ Route::group(['accounts' => ['staff']], function () {
         Route::post('/auth/two-factor/verify', [TwoFactorController::class, 'verify']);
     });
 
+    // About the own memberships, before an institution is chosen.
+    Route::get('/auth/organizations', [OwnMembershipController::class, 'index']);
+    Route::delete('/auth/organizations/{organization}', [OwnMembershipController::class, 'leave'])->whereUuid('organization');
+    Route::patch('/auth/profile', [OwnMembershipController::class, 'rename']);
+
+    // In the institution that X-Organization-Id names. Each route here says which of its roles it is for.
+    Route::prefix('/organization')->whereUuid(['branch', 'membership'])->group(function () {
+        Route::get('/', [OwnOrganizationController::class, 'show'])->middleware('organization-role:'.implode(',', StaffMembership::ROLES));
+
+        Route::middleware('organization-role:manager')->group(function () {
+            Route::get('/contracts', [OwnOrganizationController::class, 'contracts']);
+            Route::post('/branches', [OwnOrganizationController::class, 'addBranch']);
+            Route::patch('/branches/{branch}', [OwnOrganizationController::class, 'renameBranch']);
+            Route::get('/staff', [StaffController::class, 'index']);
+            Route::post('/staff', [StaffController::class, 'store']);
+            Route::delete('/staff/{membership}', [StaffController::class, 'destroy']);
+            Route::post('/staff/{membership}/invitation', [StaffController::class, 'invite']);
+        });
+    });
+
     Route::prefix('/admin')->middleware('platform-role:administrator')->whereUuid(['user', 'organization'])->group(function () {
         Route::get('/platform-staff', [PlatformStaffController::class, 'index']);
         Route::delete('/platform-staff/{user}/roles/{role}', [PlatformStaffController::class, 'removeRole']);
 
         Route::post('/organizations', [OrganizationController::class, 'store']);
+        Route::get('/organizations/{organization}/staff', [OrganizationController::class, 'staff']);
         Route::post('/organizations/{organization}/contracts', [OrganizationController::class, 'replaceContract']);
         Route::post('/organizations/{organization}/manager', [OrganizationController::class, 'replaceManager']);
         Route::post('/organizations/{organization}/suspend', [OrganizationController::class, 'suspend']);
@@ -68,6 +93,7 @@ Route::group(['accounts' => ['staff']], function () {
             Route::post('/platform-staff/{user}/two-factor/reset', [PlatformStaffController::class, 'resetTwoFactor']);
             Route::post('/platform-staff/{user}/invitation', [PlatformStaffController::class, 'invite']);
             Route::post('/organizations/{organization}/invitation', [OrganizationController::class, 'invite']);
+            Route::post('/staff/{user}/two-factor/reset', [OrganizationController::class, 'resetTwoFactor']);
         });
     });
 

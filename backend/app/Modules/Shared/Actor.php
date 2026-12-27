@@ -5,6 +5,7 @@ namespace App\Modules\Shared;
 use Closure;
 use Illuminate\Support\Facades\DB;
 use LogicException;
+use stdClass;
 use Throwable;
 
 /** Runs work in one transaction in which the database knows who is acting, and so which rows they may see. */
@@ -16,9 +17,12 @@ final class Actor
     /** @var list<array{Closure, Closure}> */
     private array $afterwards = [];
 
+    /** What the database was told, and must still know at the end. */
+    private ?stdClass $settings = null;
+
     private function __construct(
         private readonly ?string $userId,
-        private readonly ?string $organizationId,
+        private ?string $organizationId,
     ) {}
 
     /** Null means nobody is logged in, or no organization is chosen. */
@@ -54,6 +58,27 @@ final class Actor
         self::$current->afterwards[] = [$work, $failed];
     }
 
+    /**
+     * From here on the current actor acts in this organization, also in the audit. For work that begins without one, such
+     * as a request, and only once the database has said in this transaction that the user works there.
+     */
+    public static function enterOrganization(string $organizationId): void
+    {
+        self::ensureActive();
+
+        if (self::$current->organizationId !== null) {
+            throw new LogicException('The actor is in an organization already.');
+        }
+        self::$current->settings->organization_id = DB::scalar("select set_config('app.organization_id', cast(? as uuid)::text, true)", [$organizationId]);
+        self::$current->organizationId = self::$current->settings->organization_id;
+    }
+
+    /** The organization in which the current actor acts. */
+    public static function organizationId(): string
+    {
+        return self::$current?->organizationId ?? throw new LogicException('No organization has been chosen.');
+    }
+
     public static function ensureActive(): void
     {
         if (! self::$current) {
@@ -69,7 +94,7 @@ final class Actor
 
                 // The casts refuse a malformed id, which would otherwise be able to look like nobody.
                 // app.run tells this transaction from one that the work might put in its place.
-                $settings = DB::selectOne(<<<'SQL'
+                $this->settings = DB::selectOne(<<<'SQL'
                     select set_config('app.user_id', coalesce(cast(? as uuid)::text, ''), true) as user_id,
                         set_config('app.organization_id', coalesce(cast(? as uuid)::text, ''), true) as organization_id,
                         set_config('app.run', gen_random_uuid()::text, true) as run
@@ -78,7 +103,7 @@ final class Actor
                 $result = $work();
 
                 // This query also fails if an earlier error was swallowed: COMMIT alone would silently roll back.
-                if (DB::transactionLevel() !== 1 || $settings != DB::selectOne("select current_setting('app.user_id', true) as user_id, current_setting('app.organization_id', true) as organization_id, current_setting('app.run', true) as run")) {
+                if (DB::transactionLevel() !== 1 || $this->settings != DB::selectOne("select current_setting('app.user_id', true) as user_id, current_setting('app.organization_id', true) as organization_id, current_setting('app.run', true) as run")) {
                     throw new LogicException('The work ended in a different transaction or as a different actor.');
                 }
 

@@ -4,8 +4,11 @@ namespace App\Modules\Organizations;
 
 use App\Modules\Accounts\Contact;
 use App\Modules\Accounts\Invitations;
+use App\Modules\Accounts\TwoFactor;
+use App\Modules\Accounts\User;
 use App\Modules\Shared\Actor;
 use App\Modules\Shared\ApiError;
+use App\Modules\Shared\Page;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\Response;
@@ -17,13 +20,37 @@ final class OrganizationController
     /** @return array{organizations: list<array<string, string>>, next: ?string} the newest first; next is the "before" of the next page */
     public function index(Request $request): array
     {
-        $before = $request->validate(['before' => ['bail', 'nullable', 'string', 'uuid']])['before'] ?? null;
-        $size = config('medova.page_size');
-        $found = Organization::query()->when($before, fn ($query) => $query->where('id', '<', $before))
-            ->orderByDesc('id')->limit($size + 1)->get(['id', 'name', 'type', 'city', 'status']);
-        $page = $found->take($size);
+        [$organizations, $next] = Page::of(Organization::query()->select(['id', 'name', 'type', 'city', 'status']), $request);
 
-        return ['organizations' => $page->toArray(), 'next' => $found->count() > $size ? $page->last()->id : null];
+        return ['organizations' => $organizations->toArray(), 'next' => $next];
+    }
+
+    /** @return array{staff: list<array<string, mixed>>, next: ?string} for administrators only, who can reset a person from here */
+    public function staff(Request $request, string $organization): array
+    {
+        [$memberships, $next] = Page::of(StaffMembership::active(Organization::query()->findOrFail($organization)->id), $request);
+        $people = StaffMembership::people($memberships);
+
+        return ['staff' => $memberships->map(fn (StaffMembership $membership) => $membership->shown($people[$membership->user_id])
+            + ['user_id' => $membership->user_id, 'accepted' => $people[$membership->user_id]->isActive()])->all(), 'next' => $next];
+    }
+
+    /**
+     * For someone who works in an institution, which can neither do this itself nor hears of it. Without the actor
+     * middleware, as invite().
+     *
+     * @return array{invitation_sent: bool} if not, the manager of the institution can send it again
+     */
+    public function resetTwoFactor(Request $request, Invitations $invitations, string $user): array
+    {
+        $administrator = $request->user();
+        $person = Actor::run($administrator->id, null, function () use ($administrator, $user) {
+            abort_unless(StaffMembership::query()->where('user_id', $user)->whereNull('ended_at')->exists(), 404);
+
+            return TwoFactor::reset(User::staff([$user])->sole(), $administrator);
+        });
+
+        return ['invitation_sent' => $invitations->trySend($person, $administrator->id)];
     }
 
     /** @return array<string, mixed> */

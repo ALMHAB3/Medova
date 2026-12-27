@@ -17,9 +17,9 @@ final class Delivery
         $this->try($channel, fn () => $this->sender->send($channel, $to, $code));
     }
 
-    public function notice(string $channel, string $to, string $notice, string $account): void
+    public function notice(string $channel, string $to, string $notice, string $account, ?string $organization = null): void
     {
-        $this->try($channel, fn () => $this->sender->notice($channel, $to, $notice, $account));
+        $this->try($channel, fn () => $this->sender->notice($channel, $to, $notice, $account, $organization));
     }
 
     public function invitation(string $phone, string $token): void

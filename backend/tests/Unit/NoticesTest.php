@@ -12,12 +12,13 @@ class NoticesTest extends TestCase
     {
         $texts = require lang_path('ar/notices.php');
 
-        $kinds = ['account_exists', 'new_device', 'password_changed', 'password_recovered', 'phone_confirmed', 'phone_changed', 'email_confirmed', 'email_changed', 'two_factor_changed', 'two_factor_reset', 'two_factor_failures', 'recovery_code_used', 'platform_role_granted', 'manager_appointed', 'manager_role_ended', 'administrator_restored'];
+        $kinds = ['account_exists', 'new_device', 'password_changed', 'password_recovered', 'phone_confirmed', 'phone_changed', 'email_confirmed', 'email_changed', 'two_factor_changed', 'two_factor_reset', 'two_factor_failures', 'recovery_code_used', 'platform_role_granted', 'manager_appointed', 'manager_role_ended', 'staff_added', 'staff_role_ended', 'administrator_restored'];
         $this->assertSame($kinds, array_keys($texts));
         foreach ($kinds as $kind) {
-            $text = AccountNotices::text($kind, 'staff');
+            $text = AccountNotices::text($kind, 'staff', 'مؤسسة الاختبار');
             $this->assertStringContainsString('حساب العمل', $text);
             $this->assertStringContainsString('حساب المريض', AccountNotices::text($kind, 'patient'));
+            $this->assertSame(str_starts_with($kind, 'staff_'), str_contains($text, '«مؤسسة الاختبار»'));
             $this->assertMatchesRegularExpression('/\p{Arabic}/u', $text);
             $this->assertDoesNotMatchRegularExpression('/[:a-z0-9]/i', $text);
         }

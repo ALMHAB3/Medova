@@ -18,6 +18,9 @@ class FakeCodeSender implements CodeSender
     /** @var list<string> whose account each notice was about: patient or staff */
     public array $noticeAccounts = [];
 
+    /** @var list<?string> the institution that each notice named */
+    public array $noticeOrganizations = [];
+
     /** @var list<array{string, string}> phone and token */
     public array $invitations = [];
 
@@ -32,11 +35,12 @@ class FakeCodeSender implements CodeSender
         $this->codes[] = [$channel, $to, $code];
     }
 
-    public function notice(string $channel, string $to, string $notice, string $account): void
+    public function notice(string $channel, string $to, string $notice, string $account, ?string $organization = null): void
     {
         $this->deliver("$channel $to $notice");
         $this->notices[] = [$channel, $to, $notice];
         $this->noticeAccounts[] = $account;
+        $this->noticeOrganizations[] = $organization;
     }
 
     public function invitation(string $phone, string $token): void

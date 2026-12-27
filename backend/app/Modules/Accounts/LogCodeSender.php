@@ -23,9 +23,9 @@ final class LogCodeSender implements CodeSender
         $this->write("$channel $to code $code");
     }
 
-    public function notice(string $channel, string $to, string $notice, string $account): void
+    public function notice(string $channel, string $to, string $notice, string $account, ?string $organization = null): void
     {
-        $this->write("$channel $to notice $notice: ".AccountNotices::text($notice, $account));
+        $this->write("$channel $to notice $notice: ".AccountNotices::text($notice, $account, $organization));
     }
 
     public function invitation(string $phone, string $token): void

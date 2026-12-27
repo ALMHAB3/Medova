@@ -52,9 +52,12 @@ trait SignsIn
     }
 
     /** Each call is a new request, but the guard would otherwise remember the previous user. */
-    protected function as(?string $token): static
+    protected function as(SignedIn|string|null $who): static
     {
         Auth::forgetGuards();
+        $organization = $who instanceof SignedIn ? $who->organization : null;
+        $token = $who instanceof SignedIn ? $who->token : $who;
+        $organization === null ? $this->withoutHeader('X-Organization-Id') : $this->withHeader('X-Organization-Id', $organization);
 
         return $token === null ? $this->withoutToken() : $this->withToken($token);
     }

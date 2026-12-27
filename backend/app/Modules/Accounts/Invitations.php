@@ -95,11 +95,16 @@ final class Invitations
         return $pending;
     }
 
-    /** Inside Actor::run, for people who are invited together with other work: a queued job sends once that is saved. */
-    public static function sendAfterCommit(User $user): void
+    /**
+     * Inside Actor::run, for people who are invited together with other work: a queued job sends once that is saved. The
+     * job also finds out whether there is anything to accept, so that the caller cannot tell.
+     *
+     * @param  ?string  $addedTo  the name of an institution that has just added the person: an active one gets a notice instead
+     */
+    public static function sendAfterCommit(User $user, ?string $addedTo = null): void
     {
         Actor::ensureActive();
-        SendInvitation::dispatch($user->id, DB::scalar('select app.current_user_id()'));
+        SendInvitation::dispatch($user->id, DB::scalar('select app.current_user_id()'), $addedTo);
     }
 
     /**

@@ -6,10 +6,18 @@ use Closure;
 use Illuminate\Contracts\Validation\ValidationRule;
 use Normalizer;
 
-/** One part of a person's name: 2 to 50 letters of one script, with single spaces, hyphens or apostrophes inside. */
+/** A person's name or one part of it: letters of one script, 2 to 50 in a part, with single spaces, hyphens or apostrophes inside. */
 final class PersonName implements ValidationRule
 {
     private const SCRIPTS = ['Arabic', 'Latin', 'Tifinagh'];
+
+    public function __construct(private readonly int $max = 50) {}
+
+    /** @return list<mixed> for the whole name in one field, as colleagues and patients see that of staff */
+    public static function fullRules(): array
+    {
+        return ['bail', 'required', 'string', 'max:120', new self(120)];
+    }
 
     /**
      * Gives the same name one spelling: letters that only look different (presentation forms, mathematical letters)
@@ -26,8 +34,8 @@ final class PersonName implements ValidationRule
     {
         $letters = preg_match_all('/\p{L}/u', $value);
 
-        if ($letters < 2 || $letters > 50) {
-            $fail('يجب أن يكون عدد حروف :attribute بين 2 و 50.');
+        if ($letters < 2 || $letters > $this->max) {
+            $fail("يجب أن يكون عدد حروف :attribute بين 2 و $this->max.");
         } elseif (! $this->isOneScript($value)) {
             $fail('اكتب :attribute بالحروف فقط، وبلغة واحدة.');
         }

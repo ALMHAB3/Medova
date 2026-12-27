@@ -2,6 +2,7 @@
 
 use App\Modules\Accounts\Http\RequireAccount;
 use App\Modules\Accounts\Http\RequireTwoFactor;
+use App\Modules\Organizations\RequireOrganizationRole;
 use App\Modules\Platform\CreateAdministratorCommand;
 use App\Modules\Platform\RequirePlatformRole;
 use App\Modules\Platform\RestoreAdministratorCommand;
@@ -31,8 +32,8 @@ return Application::configure(basePath: dirname(__DIR__))
         $middleware->prepend([AssignRequestId::class, RejectMalformedInput::class]);
 
         // After login, and before route bindings, which already read the database.
-        $middleware->alias(['actor' => BindActor::class, 'two-factor' => RequireTwoFactor::class, 'platform-role' => RequirePlatformRole::class]);
-        foreach ([RequireAccount::class, RequireTwoFactor::class, BindActor::class] as $class) {
+        $middleware->alias(['actor' => BindActor::class, 'two-factor' => RequireTwoFactor::class, 'platform-role' => RequirePlatformRole::class, 'organization-role' => RequireOrganizationRole::class]);
+        foreach ([RequireAccount::class, RequireTwoFactor::class, BindActor::class, RequireOrganizationRole::class] as $class) {
             $middleware->prependToPriorityList(before: SubstituteBindings::class, prepend: $class);
         }
 

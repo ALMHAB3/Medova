@@ -13,11 +13,9 @@ final class BindActor
 {
     public function handle(Request $request, Closure $next): Response
     {
-        // X-Organization-Id is ignored until Task 7 can check that the user works there.
-        $organizationId = null;
-
         try {
-            return Actor::run($request->user()?->getAuthIdentifier(), $organizationId, function () use ($request, $next) {
+            // Without an organization, whatever the header says: only organization-role checks it and then chooses one.
+            return Actor::run($request->user()?->getAuthIdentifier(), null, function () use ($request, $next) {
                 $response = $next($request);
 
                 // Laravel has already turned any exception into a response here, so the status is what tells.
