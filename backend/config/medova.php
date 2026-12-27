@@ -26,5 +26,7 @@ return [
         'consent_requests_per_doctor_and_file_number_per_hour' => 3,
         'consent_requests_per_file_number_per_hour' => 15, // By all doctors together.
         'mistyped_file_numbers_per_doctor_per_hour' => 20,
+        'record_requests_per_person_per_minute' => 60, // To records of others, refused ones too.
+        'own_record_changes_per_patient_per_hour' => 60,
     ],
 ];

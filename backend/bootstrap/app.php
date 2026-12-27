@@ -10,6 +10,7 @@ use App\Modules\Shared\ApiError;
 use App\Modules\Shared\Http\AssignRequestId;
 use App\Modules\Shared\Http\BindActor;
 use App\Modules\Shared\Http\ErrorResponse;
+use App\Modules\Shared\Http\ForbidStorage;
 use App\Modules\Shared\Http\RejectMalformedInput;
 use App\Modules\Shared\PrivateErrorLog;
 use Illuminate\Foundation\Application;
@@ -29,7 +30,7 @@ return Application::configure(basePath: dirname(__DIR__))
     ->withCommands([CreateAdministratorCommand::class, RestoreAdministratorCommand::class])
     ->withMiddleware(function (Middleware $middleware): void {
         // First the id, so that a refused request has one too.
-        $middleware->prepend([AssignRequestId::class, RejectMalformedInput::class]);
+        $middleware->prepend([AssignRequestId::class, ForbidStorage::class, RejectMalformedInput::class]);
 
         // After login, and before route bindings, which already read the database.
         $middleware->alias(['actor' => BindActor::class, 'two-factor' => RequireTwoFactor::class, 'platform-role' => RequirePlatformRole::class, 'organization-role' => RequireOrganizationRole::class]);

@@ -13,7 +13,10 @@ use App\Modules\Organizations\OwnOrganizationController;
 use App\Modules\Organizations\StaffController;
 use App\Modules\Organizations\StaffMembership;
 use App\Modules\Platform\PlatformStaffController;
+use App\Modules\Records\AccessLogController;
+use App\Modules\Records\DoctorAllergyController;
 use App\Modules\Records\DoctorConsentController;
+use App\Modules\Records\PatientAllergyController;
 use App\Modules\Records\PatientConsentController;
 use App\Modules\Shared\Http\LimitPublicRequests;
 use Illuminate\Support\Facades\Route;
@@ -50,12 +53,18 @@ Route::group(['accounts' => ['patient', 'staff']], function () {
 Route::group(['accounts' => ['patient']], function () {
     Route::get('/me', [ProfileController::class, 'show']);
 
-    Route::prefix('/me')->whereUuid(['consentRequest', 'consent'])->group(function () {
+    Route::prefix('/me')->whereUuid(['consentRequest', 'consent', 'allergy'])->group(function () {
         Route::get('/consent-requests', [PatientConsentController::class, 'requests']);
         Route::post('/consent-requests/{consentRequest}/approve', [PatientConsentController::class, 'approve']);
         Route::post('/consent-requests/{consentRequest}/decline', [PatientConsentController::class, 'decline']);
         Route::get('/consents', [PatientConsentController::class, 'consents']);
         Route::delete('/consents/{consent}', [PatientConsentController::class, 'revoke']);
+
+        Route::get('/allergies', [PatientAllergyController::class, 'index']);
+        Route::post('/allergies', [PatientAllergyController::class, 'store']);
+        Route::post('/allergies/none-known', [PatientAllergyController::class, 'storeNoneKnown']);
+        Route::delete('/allergies/{allergy}', [PatientAllergyController::class, 'withdraw']);
+        Route::get('/access-log', AccessLogController::class);
     });
 });
 
@@ -71,7 +80,7 @@ Route::group(['accounts' => ['staff']], function () {
     Route::delete('/auth/organizations/{organization}', [OwnMembershipController::class, 'leave'])->whereUuid('organization');
 
     // In the institution that X-Organization-Id names. Each route here says which of its roles it is for.
-    Route::prefix('/organization')->whereUuid(['branch', 'membership', 'consentRequest'])->group(function () {
+    Route::prefix('/organization')->whereUuid(['branch', 'membership', 'consentRequest', 'patient', 'allergy'])->group(function () {
         Route::get('/', [OwnOrganizationController::class, 'show'])->middleware('organization-role:'.implode(',', StaffMembership::ROLES));
 
         Route::middleware('organization-role:manager')->group(function () {
@@ -88,6 +97,12 @@ Route::group(['accounts' => ['staff']], function () {
         Route::middleware('organization-role:doctor')->group(function () {
             Route::post('/consent-requests', [DoctorConsentController::class, 'store']);
             Route::get('/consent-requests/{consentRequest}', [DoctorConsentController::class, 'show']);
+
+            // Whatever is under /patients/{patient} begins with RecordAccess::open, before it looks at the input.
+            Route::get('/patients/{patient}/allergies', [DoctorAllergyController::class, 'index']);
+            Route::post('/patients/{patient}/allergies', [DoctorAllergyController::class, 'store']);
+            Route::post('/patients/{patient}/allergies/none-known', [DoctorAllergyController::class, 'storeNoneKnown']);
+            Route::delete('/patients/{patient}/allergies/{allergy}', [DoctorAllergyController::class, 'withdraw']);
         });
     });
 

@@ -113,4 +113,12 @@ class ErrorFormatTest extends TestCase
     {
         $this->assertMatchesRegularExpression('/^[\p{Arabic}\s.،؟]+$/u', $text);
     }
+
+    /** Whatever the answer is, and whoever refused it. */
+    public function test_no_answer_may_be_stored(): void
+    {
+        foreach (['/api/v1/health', '/api/v1/me', '/api/v1/nothing', '/api/v1/health?x=%00'] as $path) {
+            $this->getJson($path)->assertHeader('Cache-Control', 'no-store, private');
+        }
+    }
 }

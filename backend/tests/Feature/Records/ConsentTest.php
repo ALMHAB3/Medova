@@ -6,7 +6,6 @@ use App\Modules\Shared\Actor;
 use App\Modules\Shared\Audit;
 use App\Modules\Shared\FileNumber;
 use App\Modules\Shared\KeyedHash;
-use Closure;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Redis;
@@ -15,6 +14,7 @@ use Illuminate\Testing\TestResponse;
 use PHPUnit\Framework\Attributes\TestWith;
 use Tests\Support\Actors;
 use Tests\Support\CommitsData;
+use Tests\Support\OpensRecords;
 use Tests\Support\RegistersPatients;
 use Tests\Support\RunsInParallel;
 use Tests\Support\SignedIn;
@@ -24,7 +24,7 @@ use Tests\TestCase;
 /** The clock of the database cannot be moved, so rows are made older instead. */
 class ConsentTest extends TestCase
 {
-    use CommitsData, RegistersPatients, RunsInParallel, SignsIn;
+    use CommitsData, OpensRecords, RegistersPatients, RunsInParallel, SignsIn;
 
     private const ASK = '/api/v1/organization/consent-requests';
 
@@ -702,26 +702,6 @@ class ConsentTest extends TestCase
         $this->as($doctor)->deleteJson("/api/v1/auth/organizations/$doctor->organization")->assertNoContent();
     }
 
-    /** What $then does while $first is not committed: its result, or 55P03 if it had to wait. Nothing is kept. */
-    private function whileOpen(SignedIn $who, Closure $first, SignedIn $other, Closure $then): mixed
-    {
-        $owner = $this->owner();
-        $owner->beginTransaction();
-
-        try {
-            $owner->select("select set_config('app.user_id', ?, true), set_config('app.organization_id', ?, true)", [$who->id, $who->organization ?? '']);
-            $first($owner);
-
-            return $this->attempt($other, function () use ($then) {
-                DB::statement("set local lock_timeout = '150ms'");
-
-                return $then(DB::connection());
-            });
-        } finally {
-            $owner->rollBack();
-        }
-    }
-
     private function ask(SignedIn $doctor, mixed $number): TestResponse
     {
         return $this->as($doctor)->postJson(self::ASK, ['file_number' => $number]);
@@ -765,31 +745,6 @@ class ConsentTest extends TestCase
         return Actor::run($doctor->id, $doctor->organization, fn () => DB::scalar('select app.has_active_consent(?)', [$id]));
     }
 
-    private function patientId(SignedIn $patient): string
-    {
-        return $this->patientRow($patient)->id;
-    }
-
-    private function fileNumber(SignedIn $patient): string
-    {
-        return $this->patientRow($patient)->file_number;
-    }
-
-    private function patientRow(SignedIn $patient): object
-    {
-        return Actor::run($patient->id, null, fn () => DB::table('patients')->where('user_id', $patient->id)->first());
-    }
-
-    /** As if it had been made so long ago. */
-    private function age(string $table, string $id, string $age): void
-    {
-        [$from, $life] = ['consents' => ['granted_at', '24 hours'], 'consent_requests' => ['created_at', '15 minutes']][$table];
-        // Minutes and seconds alone would be read as hours and minutes.
-        $age = preg_replace('/^([0-9]+:[0-9.]+) minutes$/', '0:$1', $age);
-        $answered = $table === 'consent_requests' ? "answered_at = answered_at - interval '$age', " : '';
-        $this->owner()->update("update $table set $answered$from = now() - interval '$age', expires_at = now() - interval '$age' + interval '$life' where id = ?", [$id]);
-    }
-
     /** What a client can see of an answer, without what differs between any two. */
     private function shape(TestResponse $response): array
     {
@@ -797,22 +752,5 @@ class ConsentTest extends TestCase
         $body = preg_replace(['/[0-9a-f-]{36}/', '/\d{4}-\d\d-\d\dT[\d:]+Z/'], ['id', 'time'], $response->getContent());
 
         return [$response->status(), $headers, $body, strlen($response->getContent())];
-    }
-
-    /** What the work returned, or the state of its error. Nothing is kept. */
-    private function attempt(SignedIn $person, Closure $work): int|string|bool|array|null
-    {
-        $result = null;
-
-        try {
-            Actor::run($person->id ?: null, $person->organization, function () use ($work, &$result) {
-                $result = $work();
-                throw new \RuntimeException('undo');
-            });
-        } catch (QueryException $e) {
-            return $e->getCode();
-        } catch (\RuntimeException) {
-            return $result;
-        }
     }
 }

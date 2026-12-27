@@ -22,17 +22,27 @@ final class Audit
         self::write(self::entry('allowed', $action, $patientId, null, $subjectType, $subjectId));
     }
 
+    /** For what was allowed and seen although the work is rolled back, such as a change that a record refused. */
+    public static function allowedAnyway(string $action, ?string $patientId = null, ?string $subjectType = null, ?string $subjectId = null): void
+    {
+        self::afterwards(self::entry('allowed', $action, $patientId, null, $subjectType, $subjectId));
+    }
+
     /** Written after the work has ended, so it stays when the denial rolls the work back. */
     public static function denied(string $action, ?string $patientId, string $reason, ?string $subjectType = null, ?string $subjectId = null): void
     {
-        $entry = self::entry('denied', $action, $patientId, $reason, $subjectType, $subjectId);
+        self::afterwards(self::entry('denied', $action, $patientId, $reason, $subjectType, $subjectId));
+    }
 
+    /** @param  array<string, ?string>  $entry */
+    private static function afterwards(array $entry): void
+    {
         Actor::afterwards(
             fn () => self::write($entry),
             // A value that is not a code may be why it failed, and may be private.
-            fn () => Log::error('Denied audit entry not saved', array_map(
+            fn () => Log::error(ucfirst($entry['outcome']).' audit entry not saved', array_map(
                 fn (string $value) => preg_match(self::CODE, $value) ? $value : 'invalid',
-                ['action' => $action, 'reason' => $reason],
+                array_filter(['action' => $entry['action'], 'reason' => $entry['reason']]),
             )),
         );
     }

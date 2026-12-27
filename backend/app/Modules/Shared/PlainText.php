@@ -26,9 +26,15 @@ final class PlainText
         }
     }
 
-    /** @return list<string> for the name of a place or an institution: at least one letter, and nothing invisible */
+    /** @return list<string> for the name of a place, an institution or a substance */
     public static function nameRules(int $max): array
     {
-        return ['bail', 'required', 'string', 'min:2', 'regex:/^(?=.*\p{L})\P{C}+$/Du', "max:$max"];
+        return ['bail', 'required', ...self::rules($max)];
+    }
+
+    /** @return list<string> at least one letter, and nothing invisible */
+    public static function rules(int $max): array
+    {
+        return ['string', 'min:2', 'regex:/^(?=.*\p{L})\P{C}+$/Du', "max:$max"];
     }
 }

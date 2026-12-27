@@ -13,6 +13,7 @@ use Illuminate\Support\Str;
 use Tests\Support\Actors;
 use Tests\Support\CommitsData;
 use Tests\Support\InstitutionTables;
+use Tests\Support\OpensRecords;
 use Tests\Support\RegistersPatients;
 use Tests\Support\RunsInParallel;
 use Tests\Support\SignedIn;
@@ -22,7 +23,7 @@ use Tests\TestCase;
 /** The wall between institutions, over HTTP and in the database by itself. */
 class IsolationTest extends TestCase
 {
-    use CommitsData, InstitutionTables, RegistersPatients, RunsInParallel, SignsIn;
+    use CommitsData, InstitutionTables, OpensRecords, RegistersPatients, RunsInParallel, SignsIn;
 
     private const URL = '/api/v1/organization';
 
@@ -124,31 +125,14 @@ class IsolationTest extends TestCase
 
                 foreach ([$a, $b] as $target) {
                     $expected = $isManager && $target === $a ? 1 : '42501';
-                    $this->assertSame($expected, $this->attempt($person, $setting, fn () => (int) DB::table('branches')->insert(['organization_id' => $target, 'name' => 'فرع آخر'])), "$where adds a branch");
-                    $this->assertSame($expected, $this->attempt($person, $setting, fn () => (int) DB::table('staff_memberships')->insert(['organization_id' => $target, 'user_id' => $someone, 'role' => 'doctor', 'full_name' => 'xx'])), "$where adds staff");
+                    $this->assertSame($expected, $this->attempt(new SignedIn($person ?? '', '', $setting), fn () => (int) DB::table('branches')->insert(['organization_id' => $target, 'name' => 'فرع آخر'])), "$where adds a branch");
+                    $this->assertSame($expected, $this->attempt(new SignedIn($person ?? '', '', $setting), fn () => (int) DB::table('staff_memberships')->insert(['organization_id' => $target, 'user_id' => $someone, 'role' => 'doctor', 'full_name' => 'xx'])), "$where adds staff");
                 }
                 // Without a condition no row has to be readable, so only the policy for the update decides.
-                $this->assertSame($isManager ? 1 : 0, $this->attempt($person, $setting, fn () => DB::update("update branches set name = 'xx'")), "$where renames branches");
-                $this->assertSame($isManager ? $others : 0, $this->attempt($person, $setting, fn () => DB::update("update staff_memberships set full_name = 'xx'")), "$where renames staff");
-                $this->assertSame($isManager ? $others : 0, $this->attempt($person, $setting, fn () => DB::update('update staff_memberships set ended_at = now()')), "$where ends staff");
+                $this->assertSame($isManager ? 1 : 0, $this->attempt(new SignedIn($person ?? '', '', $setting), fn () => DB::update("update branches set name = 'xx'")), "$where renames branches");
+                $this->assertSame($isManager ? $others : 0, $this->attempt(new SignedIn($person ?? '', '', $setting), fn () => DB::update("update staff_memberships set full_name = 'xx'")), "$where renames staff");
+                $this->assertSame($isManager ? $others : 0, $this->attempt(new SignedIn($person ?? '', '', $setting), fn () => DB::update('update staff_memberships set ended_at = now()')), "$where ends staff");
             }
-        }
-    }
-
-    /** What the work returned, or the state of its error. */
-    private function attempt(?string $person, ?string $organization, \Closure $work): int|string
-    {
-        $result = null;
-
-        try {
-            Actor::run($person, $organization, function () use ($work, &$result) {
-                $result = $work();
-                throw new \RuntimeException('undo');
-            });
-        } catch (QueryException $e) {
-            return $e->getCode();
-        } catch (\RuntimeException) {
-            return $result;
         }
     }
 
@@ -215,6 +199,13 @@ class IsolationTest extends TestCase
                 $patient = Actor::run($patient, null, fn () => DB::table('patients')->value('id'));
                 $this->owner()->insert('insert into consents (request_id, patient_id, membership_id, doctor_user_id, organization_id, granted_at, expires_at)
                     select id, ?, membership_id, doctor_user_id, organization_id, now(), now() + interval \'24 hours\' from consent_requests where organization_id = ? limit 1', [$patient, $organization]);
+
+                return $own($organization);
+            },
+            // Written by a doctor there for a patient who has given nobody else a consent.
+            'allergies' => function (string $organization) use ($own) {
+                [$doctor, $patient] = [Actors::doctor($organization), $this->patientId(Actors::patient())];
+                $this->ownerAs($doctor, fn ($db) => $db->table('allergies')->insert(['patient_id' => $patient, 'kind' => 'allergy', 'substance' => 'بنسلين']));
 
                 return $own($organization);
             },
@@ -300,6 +291,10 @@ class IsolationTest extends TestCase
             'POST staff/{membership}/invitation' => 'manager',
             'POST consent-requests' => 'doctor',
             'GET consent-requests/{consentRequest}' => 'doctor',
+            'GET patients/{patient}/allergies' => 'doctor',
+            'POST patients/{patient}/allergies' => 'doctor',
+            'POST patients/{patient}/allergies/none-known' => 'doctor',
+            'DELETE patients/{patient}/allergies/{allergy}' => 'doctor',
         ], $roles);
     }
 

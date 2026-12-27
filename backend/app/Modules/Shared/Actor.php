@@ -73,6 +73,11 @@ final class Actor
         self::$current->organizationId = self::$current->settings->organization_id;
     }
 
+    public static function userId(): string
+    {
+        return self::$current?->userId ?? throw new LogicException('Nobody is acting.');
+    }
+
     /** The organization in which the current actor acts. */
     public static function organizationId(): string
     {

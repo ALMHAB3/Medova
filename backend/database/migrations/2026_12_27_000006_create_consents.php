@@ -213,6 +213,10 @@ return new class extends Migration
                     end if;
                     -- After an approval that is being saved, which would otherwise not be seen here.
                     perform from app.patients where id = named.patient_id for no key update;
+                    -- First the wait for a doctor who has the record open (app.open_record), then the time.
+                    perform from app.consents
+                    where patient_id = named.patient_id and doctor_user_id = named.doctor_user_id and organization_id = named.organization_id and revoked_at is null
+                    for no key update;
                     update app.consents set revoked_at = clock_timestamp()
                     where patient_id = named.patient_id and doctor_user_id = named.doctor_user_id and organization_id = named.organization_id
                         and revoked_at is null and clock_timestamp() < expires_at;

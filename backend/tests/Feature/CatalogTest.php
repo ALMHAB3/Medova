@@ -12,6 +12,9 @@ class CatalogTest extends TestCase
 {
     use CommitsData, InstitutionTables;
 
+    /** The condition by which a patient reaches the own rows, as PostgreSQL prints it. */
+    private const OWN = '.patient_id) AND (p.user_id = ( SELECT current_user_id() AS current_user_id))';
+
     public function test_every_table_forces_row_security_unless_it_is_listed_here(): void
     {
         $open = $this->owner()->select(<<<'SQL'
@@ -94,6 +97,68 @@ class CatalogTest extends TestCase
         ];
     }
 
+    /**
+     * Row security of what belongs to a patient lets in the patient and whoever may open the record, and no role by itself:
+     * no manager, reception, laboratory, pharmacist, administrator, support or finance.
+     */
+    public function test_every_table_of_patients_is_open_only_to_the_patient_and_through_the_record(): void
+    {
+        $this->assertSame([], $this->patientFaults());
+
+        $bad = [
+            "(select app.has_organization_role(app.current_organization_id(), '{doctor}'))",
+            "(select app.has_platform_role('administrator'))",
+            "app.may_open_record(patient_id, 'allergies') or (select app.has_platform_role('support'))",
+            'true',
+        ];
+        foreach ($bad as $rule) {
+            $this->owner()->beginTransaction();
+
+            try {
+                $this->owner()->unprepared("create policy bad_policy on app.allergies for select to medova_app using ($rule)");
+                $this->assertSame(['allergies.bad_policy'], $this->patientFaults());
+            } finally {
+                $this->owner()->rollBack();
+            }
+        }
+        $this->owner()->beginTransaction();
+
+        try {
+            $this->owner()->unprepared('create table app.bad (id uuid primary key, patient_id uuid references app.patients (id)); alter table app.bad enable row level security');
+            $this->assertSame(['bad: row security not forced'], $this->patientFaults());
+        } finally {
+            $this->owner()->rollBack();
+        }
+    }
+
+    /** @return list<string> */
+    private function patientFaults(): array
+    {
+        $others = ['audit_logs_insert']; // Insert only, for everyone who acts. Nobody reads the audit but its owner.
+        $faults = [];
+        $tables = $this->owner()->select(<<<'SQL'
+            select relname, relrowsecurity and relforcerowsecurity as forced from pg_class join pg_attribute on attrelid = pg_class.oid
+            where relnamespace = 'app'::regnamespace and relkind in ('r', 'p') and attname = 'patient_id' and not attisdropped order by 1
+            SQL);
+        $this->assertContains('allergies', array_column($tables, 'relname'));
+
+        foreach ($tables as $table) {
+            if (! $table->forced) {
+                $faults[] = "$table->relname: row security not forced";
+            }
+            foreach ($this->owner()->select("select * from pg_policies where schemaname = 'app' and tablename = ? and roles && '{medova_app,public}' order by policyname", [$table->relname]) as $policy) {
+                foreach (array_filter([$policy->qual, $policy->with_check]) as $rule) {
+                    $right = ! str_contains($rule, ' OR ') && (str_contains($rule, self::OWN) || preg_match('/(?<!NOT )may_open_record\(patient_id, /', $rule) === 1);
+                    if (! $right && ! in_array($policy->policyname, $others, true)) {
+                        $faults[] = "$table->relname.$policy->policyname";
+                    }
+                }
+            }
+        }
+
+        return $faults;
+    }
+
     public function test_rules_that_are_right_are_not_faults(): void
     {
         $this->owner()->beginTransaction();
@@ -130,6 +195,11 @@ class CatalogTest extends TestCase
             'institution_contracts_finance' => 'has_platform_role(',
             'commission_rates_finance' => 'has_platform_role(',
             'staff_memberships_finance' => 'has_platform_role(',
+            'allergies_patient' => self::OWN, // The patient, in whichever institution it was written.
+            'allergies_patient_insert' => self::OWN,
+            'allergies_patient_withdraw' => self::OWN,
+            'allergies_doctor' => 'may_open_record(', // The consent opens what every institution wrote.
+            'allergies_doctor_withdraw' => 'may_open_record(',
             'audit_logs_insert' => 'true', // Insert only, and the stamp trigger writes who and where.
         ];
         // Ids without a foreign key, because the entry must outlive whatever it describes.
