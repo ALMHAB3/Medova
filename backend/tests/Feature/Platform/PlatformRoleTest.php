@@ -53,7 +53,7 @@ class PlatformRoleTest extends TestCase
 
         $added = $this->add($token, ['phone' => '092 000 0002', 'email' => 'Support@Example.com', 'role' => 'support'])->assertStatus(201);
         $id = $added->json('id');
-        $added->assertExactJson(['id' => $id, 'phone' => self::OTHER, 'email' => 'support@example.com', 'accepted' => false, 'roles' => ['support']]);
+        $added->assertExactJson(['id' => $id, 'phone' => self::OTHER, 'email' => 'support@example.com', 'accepted' => false, 'roles' => ['support'], 'invitation_sent' => true]);
         $this->assertSame([self::OTHER], array_column($this->sender->invitations, 0));
 
         // Adding again is harmless, and a person may have several roles.
@@ -87,9 +87,12 @@ class PlatformRoleTest extends TestCase
         [, $token] = $this->administrator();
         $this->as($other)->getJson('/api/v1/admin/platform-staff')->assertStatus(404);
 
-        $this->add($token, ['role' => 'administrator'])->assertStatus(201)->assertJsonPath('id', $id)->assertJsonPath('accepted', true);
+        $this->add($token, ['role' => 'administrator'])->assertStatus(201)->assertJsonPath('id', $id)->assertJsonPath('accepted', true)->assertJsonPath('invitation_sent', false);
 
         $this->assertSame([], $this->sender->invitations);
+        $this->assertSame([['sms', self::OTHER, 'platform_role_granted']], $this->takeNotices());
+        $this->add($token, ['role' => 'administrator'])->assertStatus(201); // Nothing new, so no notice.
+        $this->assertSame([], $this->takeNotices());
         $this->as($other)->getJson('/api/v1/admin/platform-staff')->assertOk();
         $this->as($token)->postJson("/api/v1/admin/platform-staff/$id/invitation")->assertStatus(422)->assertJsonPath('error.code', 'already_accepted');
     }
@@ -114,7 +117,7 @@ class PlatformRoleTest extends TestCase
         [$admin, $token] = $this->administrator();
         $this->sender->down = true;
 
-        $this->add($token)->assertStatus(503)->assertJsonPath('error.code', 'delivery_failed');
+        $this->add($token)->assertStatus(201)->assertJsonPath('invitation_sent', false);
 
         // The person is saved, and shown as not accepted.
         $id = $this->as($token)->getJson('/api/v1/admin/platform-staff')->assertJsonPath('staff.1.accepted', false)->json('staff.1.id');
@@ -127,6 +130,18 @@ class PlatformRoleTest extends TestCase
         $this->staff('+218920000003');
         $resend($this->owner()->table('users')->where('phone', '+218920000003')->value('id'))->assertStatus(404);
         $this->assertSame(array_fill(0, 3, ['allowed', 'invitation_sent', $admin, $id]), $this->audit('invitation_sent'));
+    }
+
+    /** The role is saved either way, so the answer is a success that says what is missing. */
+    public function test_a_role_is_saved_even_when_no_more_messages_may_be_sent(): void
+    {
+        [, $token] = $this->administrator();
+        foreach ([true, true, true, false] as $sent) {
+            $this->add($token)->assertStatus(201)->assertJsonPath('invitation_sent', $sent);
+        }
+
+        $id = $this->owner()->table('users')->where('phone', self::OTHER)->value('id');
+        $this->as($token)->postJson("/api/v1/admin/platform-staff/$id/invitation")->assertStatus(429);
     }
 
     public function test_a_removed_role_ends_at_the_next_request(): void
@@ -192,30 +207,127 @@ class PlatformRoleTest extends TestCase
         [$admin, $token] = $this->administrator();
         $id = $this->staff(self::OTHER, 'support');
         $other = $this->staffLogin(self::OTHER)->json('token');
-        [$secret, $codes] = $this->setUpTwoFactor($other);
-        $this->takeNotices();
-        $reset = fn (string $token, string $id) => $this->as($token)->postJson("/api/v1/admin/platform-staff/$id/two-factor/reset");
+        $this->setUpTwoFactor($other);
+        $institutionStaff = $this->staff('+218920000003');
+        $this->patient();
 
-        $reset($token, $admin)->assertStatus(422)->assertJsonPath('error.code', 'own_two_factor');
-        $reset($other, $admin)->assertStatus(404);
-        $reset($token, (string) Str::uuid7())->assertStatus(404);
+        $this->reset($token, $admin)->assertStatus(422)->assertJsonPath('error.code', 'own_two_factor');
+        $this->reset($other, $admin)->assertStatus(404);
+        foreach ([(string) Str::uuid7(), $institutionStaff, $this->userId()] as $unknown) {
+            $this->reset($token, $unknown)->assertStatus(404);
+        }
         $unpassed = $this->staffLogin(self::ADMIN, ['device_id' => self::NEW_DEVICE])->json('token');
-        $reset($unpassed, $id)->assertStatus(403)->assertJsonPath('error.code', 'two_factor_required');
+        $this->reset($unpassed, $id)->assertStatus(403)->assertJsonPath('error.code', 'two_factor_required');
+
+        $this->assertSame([1, 0], [$this->owner()->table('two_factor_secrets')->count(), $this->owner()->table('users')->whereNull('password')->count()]);
+        $this->assertSame([], $this->sender->invitations);
+    }
+
+    /** The person may have been reset because someone else has the password, so that alone must be worth nothing. */
+    public function test_a_reset_leads_through_the_phone_to_a_new_password_and_a_new_authenticator(): void
+    {
+        [$admin, $token] = $this->administrator();
+        $id = $this->staff(self::OTHER, 'administrator', ['email' => 'other@example.com', 'email_verified_at' => now()]);
+        $other = $this->staffLogin(self::OTHER)->json('token');
+        [$secret, $codes] = $this->setUpTwoFactor($other);
+        $recovery = $this->recover(self::OTHER, 'staff');
+        $recoveryCode = $this->sender->lastCode();
+        $sent = $this->sender->codes;
+        foreach (range(1, 5) as $i) {
+            $this->twoFactor($other, 'verify', ['code' => $this->wrongTotp($secret)])->assertStatus(422);
+        }
         $this->takeNotices();
-        $this->assertSame(1, $this->owner()->table('two_factor_secrets')->count());
 
-        $reset($token, $id)->assertNoContent();
+        $this->reset($token, $id)->assertOk()->assertExactJson(['invitation_sent' => true]);
 
-        $this->as($other)->getJson('/api/v1/auth/sessions')->assertStatus(401);
-        $this->assertSame([['sms', self::OTHER, 'two_factor_reset']], $this->takeNotices());
+        $this->assertSame([['sms', self::OTHER, 'two_factor_reset'], ['email', 'other@example.com', 'two_factor_reset']], $this->takeNotices());
+        $this->assertSame([self::OTHER], array_column($this->sender->invitations, 0));
         $this->assertSame([['allowed', 'two_factor_reset', $admin, $id]], $this->audit('two_factor_reset'));
         $this->assertSame([0, 0], [$this->owner()->table('two_factor_secrets')->count(), $this->owner()->table('two_factor_recovery_codes')->count()]);
 
-        // The person starts again with the password and a new setup.
-        $next = $this->staffLogin(self::OTHER)->assertJsonPath('two_factor', 'setup')->json('token');
+        // The session, the password and the forgotten-password way are all closed. Its answer is the usual one.
+        $this->as($other)->getJson('/api/v1/auth/sessions')->assertStatus(401);
+        $this->staffLogin(self::OTHER)->assertStatus(401)->assertJsonPath('error.code', 'invalid_login');
+        $this->completeRecovery($recovery, $recoveryCode, app: 'staff')->assertStatus(422)->assertJsonPath('error.code', 'invalid_code');
+        $this->recover(self::OTHER, 'staff');
+        $this->recover('other@example.com', 'staff');
+        $this->assertSame($sent, $this->sender->codes);
+
+        // The role is void meanwhile, so the other administrator is the last one.
+        $this->as($token)->getJson('/api/v1/admin/platform-staff')->assertJsonPath('staff.1.accepted', false)->assertJsonPath('staff.1.roles', ['administrator']);
+        $this->remove($token, $admin, 'administrator')->assertStatus(422)->assertJsonPath('error.code', 'last_administrator');
+
+        $this->accept(self::NEW_PASSWORD)->assertNoContent();
+        $next = $this->staffLogin('other@example.com', ['password' => self::NEW_PASSWORD])->assertOk()->assertJsonPath('two_factor', 'setup')->json('token');
+        // The wrong codes from before the reset are forgotten.
+        $new = $this->setUpTwoFactor($next)[0];
         $this->twoFactor($next, 'verify', ['code' => $codes[0]])->assertStatus(422);
-        $this->setUpTwoFactor($next);
-        $this->as($next)->getJson('/api/v1/auth/sessions')->assertOk();
+        $this->twoFactor($next, 'verify', ['code' => $this->totp($new, 1)])->assertNoContent();
+        $this->as($next)->getJson('/api/v1/admin/platform-staff')->assertOk()->assertJsonPath('staff.1.accepted', true);
+        $this->remove($token, $admin, 'administrator')->assertNoContent();
+    }
+
+    public function test_a_reset_whose_message_was_not_delivered_stands_and_the_message_can_be_sent_again(): void
+    {
+        [, $token] = $this->administrator();
+        $this->add($token);
+        $old = $this->sender->lastInvitation();
+        $id = $this->owner()->table('users')->where('phone', self::OTHER)->value('id');
+        $this->owner()->table('users')->where('id', $id)->update(['password' => '$argon2id$fake', 'phone_verified_at' => now()]);
+        $this->sender->down = true;
+
+        $this->reset($token, $id)->assertOk()->assertExactJson(['invitation_sent' => false]);
+
+        // An earlier token does not come back to life.
+        $this->accept(token: $old)->assertStatus(422)->assertJsonPath('error.code', 'invalid_invitation');
+        $this->sender->down = false;
+        $this->as($token)->postJson("/api/v1/admin/platform-staff/$id/invitation")->assertNoContent();
+        $this->accept()->assertNoContent();
+    }
+
+    /** The phone was confirmed by the account after someone else had been invited with it. */
+    public function test_a_reset_is_possible_while_an_invited_person_has_the_same_phone(): void
+    {
+        [, $token] = $this->administrator();
+        $this->add($token);
+        $id = $this->staff(self::OTHER, 'finance');
+
+        $this->reset($token, $id)->assertOk();
+
+        $this->accept()->assertNoContent();
+        $this->assertNotNull($this->owner()->table('users')->where('id', $id)->value('password'));
+        $this->add($token, ['role' => 'support'])->assertJsonPath('id', $id);
+    }
+
+    public function test_two_administrators_who_reset_each_other_at_once_leave_one(): void
+    {
+        [$a, $tokenA] = $this->administrator();
+        $b = $this->staff(self::OTHER, 'administrator');
+        $tokenB = $this->passedLogin(self::OTHER);
+
+        $results = $this->parallel([fn () => $this->reset($tokenA, $b)->status(), fn () => $this->reset($tokenB, $a)->status()]);
+
+        // The second is refused as someone without the role, or without a session.
+        sort($results);
+        $this->assertContains($results, [[200, 401], [200, 404]]);
+        $this->assertSame(1, $this->owner()->table('users')->whereNotNull('password')->count());
+    }
+
+    public function test_the_last_role_of_an_invited_person_takes_the_invitation_with_it(): void
+    {
+        [$admin, $token] = $this->administrator();
+        $id = $this->add($token, ['role' => 'support'])->json('id');
+        $this->add($token, ['role' => 'finance']);
+
+        $this->remove($token, $id, 'support')->assertNoContent();
+        $this->assertSame(1, $this->owner()->table('staff_invitations')->count());
+        $this->remove($token, $id, 'finance')->assertNoContent();
+
+        $this->accept()->assertStatus(422)->assertJsonPath('error.code', 'invalid_invitation');
+        $this->assertSame([['allowed', 'invitation_ended', $admin, $id]], $this->audit('invitation_ended'));
+        // Invited again, it is the same person.
+        $this->add($token)->assertJsonPath('id', $id);
+        $this->accept()->assertNoContent();
     }
 
     public function test_a_code_that_is_right_during_a_reset_leaves_no_session(): void
@@ -226,11 +338,11 @@ class PlatformRoleTest extends TestCase
         $other = $this->staffLogin(self::OTHER)->json('token');
 
         $results = $this->parallel([
-            fn () => $this->as($token)->postJson("/api/v1/admin/platform-staff/$id/two-factor/reset")->status(),
+            fn () => $this->reset($token, $id)->status(),
             fn () => $this->twoFactor($other, 'verify', ['code' => $codes[0]])->status(),
         ]);
 
-        $this->assertContains($results, [[204, 204], [204, 401]]);
+        $this->assertContains($results, [[200, 204], [200, 401]]);
         $this->as($other)->getJson('/api/v1/auth/sessions')->assertStatus(401);
         $this->assertSame(0, $this->owner()->table('personal_access_tokens')->where('tokenable_id', $id)->count());
     }
@@ -244,9 +356,9 @@ class PlatformRoleTest extends TestCase
         foreach ([null, $support] as $actor) {
             $this->assertSame('forbidden', $as($actor, 'grant_platform_role(?, ?)', [$support, 'administrator']));
             $this->assertSame('forbidden', $as($actor, 'remove_platform_role(?, ?)', [$admin, 'administrator']));
-            $this->assertFalse($as($actor, 'reset_two_factor(?)', [$admin]));
+            $this->assertFalse($as($actor, 'reset_staff_account(?)', [$admin]));
         }
-        $this->assertFalse($as($admin, 'reset_two_factor(?)', [$admin]));
+        $this->assertFalse($as($admin, 'reset_staff_account(?)', [$admin]));
         $this->assertFalse($as($support, 'grant_first_administrator(?)', [$support]));
 
         foreach (['insert into platform_roles (user_id, role) values (?, \'finance\')', 'delete from platform_roles where user_id = ?', 'update platform_roles set role = \'administrator\' where user_id = ?'] as $sql) {
@@ -288,8 +400,13 @@ class PlatformRoleTest extends TestCase
         return $this->as($token)->deleteJson("/api/v1/admin/platform-staff/$id/roles/$role");
     }
 
-    private function accept(): TestResponse
+    private function reset(string $token, string $id): TestResponse
     {
-        return $this->as(null)->postJson('/api/v1/auth/invitation/accept', ['token' => $this->sender->lastInvitation(), 'password' => self::PASSWORD]);
+        return $this->as($token)->postJson("/api/v1/admin/platform-staff/$id/two-factor/reset");
+    }
+
+    private function accept(string $password = self::PASSWORD, ?string $token = null): TestResponse
+    {
+        return $this->as(null)->postJson('/api/v1/auth/invitation/accept', ['token' => $token ?? $this->sender->lastInvitation(), 'password' => $password]);
     }
 }

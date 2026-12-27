@@ -131,6 +131,9 @@ class InvitationsTest extends TestCase
         $this->assertSame($first->id, $second->id);
         $this->assertSame(1, $this->owner()->table('users')->count());
         $this->accept($token)->assertStatus(422)->assertJsonPath('error.code', 'invalid_invitation');
+        // The inviter may have mistyped the first email. Without one, the last stays.
+        $this->invite('0920000001');
+        $this->assertSame('other@example.com', $this->owner()->table('users')->value('email'));
         $this->accept()->assertNoContent();
     }
 
@@ -243,6 +246,22 @@ class InvitationsTest extends TestCase
         $this->owner()->table('users')->update(['password' => Hash::make(self::PASSWORD)]);
         $this->accept(password: self::NEW_PASSWORD)->assertStatus(422)->assertJsonPath('error.code', 'invalid_invitation');
         $this->staffLogin(self::PHONE)->assertOk();
+    }
+
+    public function test_the_database_gives_no_invitation_to_a_patient_and_changes_the_email_of_nobody_active(): void
+    {
+        $this->patient();
+        $id = $this->staff(self::PHONE, change: ['email' => 'doctor@example.com']);
+        $this->assertNull(DB::scalar('select app.renew_invitation(?, ?)', [$this->userId(), str_repeat('a', 64)]));
+
+        foreach ([$this->userId(), $id] as $user) {
+            DB::select('select app.set_invited_email(?, ?)', [$user, 'x@example.com']);
+        }
+        // Nor of someone who was active before a reset, whose email may be confirmed.
+        $this->owner()->table('users')->where('id', $id)->update(['password' => null]);
+        DB::select('select app.set_invited_email(?, ?)', [$id, 'x@example.com']);
+
+        $this->assertSame(['doctor@example.com', 'test@example.com'], $this->owner()->table('users')->orderBy('email')->pluck('email')->all());
     }
 
     private function invitations(): Invitations

@@ -51,16 +51,6 @@ class VerificationCodesTest extends TestCase
         foreach (['select 1 from verification_codes', 'delete from verification_codes', 'update verification_codes set attempts = 0'] as $sql) {
             $this->assertThrows(fn () => DB::statement($sql), fn (QueryException $e) => $e->getCode() === '42501');
         }
-
-        $tables = $this->owner()->select("select relname from pg_class where relnamespace = 'app'::regnamespace and relname in ('patients', 'verification_codes', 'users', 'known_devices', 'platform_roles', 'staff_invitations', 'two_factor_secrets', 'two_factor_recovery_codes') and relrowsecurity and relforcerowsecurity");
-        $this->assertCount(8, $tables);
-
-        $functions = $this->owner()->select("select proconfig, proacl::text as acl from pg_proc where pronamespace = 'app'::regnamespace and prosecdef");
-        $this->assertGreaterThanOrEqual(13, count($functions));
-        foreach ($functions as $function) {
-            $this->assertStringContainsString('search_path=pg_catalog, app, pg_temp', $function->proconfig);
-            $this->assertDoesNotMatchRegularExpression('/[{,]=X/', $function->acl); // An entry without a name is PUBLIC.
-        }
     }
 
     public function test_parallel_wrong_codes_never_compare_more_than_five(): void

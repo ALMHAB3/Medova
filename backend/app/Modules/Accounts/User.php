@@ -56,7 +56,7 @@ class User extends Authenticatable
         return self::query()->whereKey($id)->lockForUpdate()->sole();
     }
 
-    /** False for staff who have not accepted their invitation yet. */
+    /** False for staff who have not accepted their invitation yet, or not again since an administrator reset them. */
     public function isActive(): bool
     {
         return $this->password !== null;

@@ -54,11 +54,11 @@ Route::group(['accounts' => ['staff']], function () {
     Route::prefix('/admin')->middleware('platform-role:administrator')->whereUuid('user')->group(function () {
         Route::get('/platform-staff', [PlatformStaffController::class, 'index']);
         Route::delete('/platform-staff/{user}/roles/{role}', [PlatformStaffController::class, 'removeRole']);
-        Route::post('/platform-staff/{user}/two-factor/reset', [PlatformStaffController::class, 'resetTwoFactor']);
 
         // As above.
         Route::withoutMiddleware('actor')->group(function () {
             Route::post('/platform-staff', [PlatformStaffController::class, 'store']);
+            Route::post('/platform-staff/{user}/two-factor/reset', [PlatformStaffController::class, 'resetTwoFactor']);
             Route::post('/platform-staff/{user}/invitation', [PlatformStaffController::class, 'invite']);
         });
     });

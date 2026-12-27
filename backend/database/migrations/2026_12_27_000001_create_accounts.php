@@ -31,8 +31,9 @@ return new class extends Migration
             create unique index users_username on app.users (username);
             create unique index users_verified_phone on app.users (kind, phone) where phone_verified_at is not null;
             create unique index users_verified_email on app.users (kind, lower(email)) where email_verified_at is not null;
-            -- An invited person is one row, however often they are invited.
-            create unique index users_invited_phone on app.users (phone) where kind = 'staff' and password is null;
+            -- A person who has never accepted is one row, however often they are invited. After a reset there is no password
+            -- either, but the phone stays verified, and the index above holds it.
+            create unique index users_invited_phone on app.users (phone) where kind = 'staff' and password is null and phone_verified_at is null;
 
             grant select on app.users to medova_app;
             grant insert (id, kind, username, phone, phone_verified_at, email, email_verified_at, password) on app.users to medova_app;

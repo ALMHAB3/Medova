@@ -5,8 +5,9 @@ return [
         'minimum_age' => 16,
     ],
 
-    // Patients and staff are counted apart, even with the same phone or address.
-    // A client is one address, which a mobile network may share among many customers.
+    // What belongs to an account or destination, and the password failures of a client, are counted apart for patients and
+    // staff. The requests and sends of a client are counted together. A client is one address, which a mobile network
+    // may share among many customers.
     'limits' => [
         'auth_requests_per_client_per_minute' => 30,
         'sends_per_client_per_hour' => 60,

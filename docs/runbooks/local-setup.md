@@ -29,6 +29,14 @@ php artisan medova:create-administrator
 
 It asks for everything at the terminal, shows no password, and works only while there is no administrator. The phone counts as verified because you vouch for it, so type your own. Then log in with `app: staff` and set up two-factor at once: until that is done, the password alone is enough.
 
+**Appoint a second administrator before launch.** An administrator who loses the authenticator and the recovery codes is reset by another one. If there is no other, the way back is the server:
+
+```sh
+php artisan medova:restore-administrator
+```
+
+It asks for the phone of an existing administrator and a new password twice, removes the authenticator and ends all sessions. A notice goes to the administrator's contacts, and the audit has an entry. Log in and set up two-factor at once. It makes nobody an administrator: for any other phone it changes nothing.
+
 ## Checks
 
 From `backend/`, the same checks CI runs:

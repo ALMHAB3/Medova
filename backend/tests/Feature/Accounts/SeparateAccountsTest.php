@@ -2,6 +2,7 @@
 
 namespace Tests\Feature\Accounts;
 
+use App\Modules\Accounts\User;
 use Illuminate\Database\UniqueConstraintViolationException;
 use Tests\Support\CommitsData;
 use Tests\Support\RegistersPatients;
@@ -107,6 +108,30 @@ class SeparateAccountsTest extends TestCase
             $this->postJson('/api/v1/auth/recover/complete', $app + ['challenge_id' => '01900000-0000-7000-8000-00000000000a', 'code' => '123456', 'password' => self::PASSWORD])
                 ->assertStatus(422)->assertJsonPath('error.code', 'validation_failed');
         }
+    }
+
+    public function test_confirming_a_contact_has_its_own_sends_and_codes_for_each_account(): void
+    {
+        $patient = $this->patient();
+        $this->staff(self::PHONE);
+        $staff = $this->passedLogin('0910000001');
+        foreach (range(1, 3) as $i) {
+            $challenge = $this->addContact($patient, 'email', 'new@example.com')->assertStatus(202)->json('challenge_id');
+        }
+        $this->addContact($patient, 'email', 'new@example.com')->assertStatus(429);
+
+        $this->confirmContact($staff, $challenge)->assertStatus(422)->assertJsonPath('error.code', 'invalid_code');
+        // Not even counted as a try: for the other account there is no such challenge.
+        $this->assertSame(0, (int) $this->owner()->table('verification_codes')->where('id', $challenge)->value('attempts'));
+        $this->addContact($staff, 'email', 'new@example.com')->assertStatus(202);
+    }
+
+    public function test_other_modules_get_staff_accounts_only(): void
+    {
+        $this->patient();
+        $id = $this->staff(self::PHONE);
+
+        $this->assertSame([$id], User::staff([$this->userId(), $id])->pluck('id')->all());
     }
 
     public function test_a_contact_is_compared_with_accounts_of_the_same_kind(): void

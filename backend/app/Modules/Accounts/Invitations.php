@@ -26,12 +26,14 @@ final class Invitations
     /**
      * The staff account of this phone, inside Actor::run: an active one as it is, the one that was invited before, or
      * a new one. The phone is the identity, and the only place an invitation goes to, so that nobody gets two
-     * accounts. The email of an existing account is not changed. That the person is also a patient plays no part.
+     * accounts. The email replaces that of someone who has never accepted, and of nobody else. That the person is also a
+     * patient plays no part.
      */
     public static function invite(string $phone, ?string $email): User
     {
         Actor::ensureActive();
         $phone = PhoneNumber::normalize($phone);
+        $email = $email === null ? null : Contact::normalize('email', $email);
 
         // An active account comes first: someone else may have been invited with a phone that it confirmed later.
         $find = fn () => User::query()->where('kind', 'staff')->where('phone', $phone)
@@ -41,9 +43,14 @@ final class Invitations
         if (! $user = $find()) {
             DB::insert(<<<'SQL'
                 insert into users (id, kind, phone, email) values (uuidv7(), 'staff', ?, ?)
-                on conflict (phone) where kind = 'staff' and password is null do nothing
-                SQL, [$phone, $email === null ? null : Contact::normalize('email', $email)]);
+                on conflict (phone) where kind = 'staff' and password is null and phone_verified_at is null do nothing
+                SQL, [$phone, $email]);
             $user = $find();
+        }
+
+        if ($email !== null && $email !== $user->email && ! $user->isActive()) {
+            DB::select('select app.set_invited_email(?, ?)', [$user->id, $email]);
+            $user = $user->refresh();
         }
 
         return $user;
@@ -88,7 +95,30 @@ final class Invitations
         return $pending;
     }
 
-    /** Sets the first password. The token was sent to the phone, so that is verified, and nothing else. Gives no session. */
+    /**
+     * For a success that stands without the message: false if it could not be sent, or if there was nothing to accept.
+     * Then send() can be called again, and tells what is wrong.
+     */
+    public function trySend(User $user, ?string $by): bool
+    {
+        return rescue(fn () => $this->send($user, $by), false);
+    }
+
+    /**
+     * To be called, inside Actor::run, whenever someone loses a role: without any work left, an open invitation ends.
+     * Which work counts is decided by the function in the database.
+     */
+    public static function endIfWithoutWork(string $userId): void
+    {
+        if (DB::scalar('select app.end_invitation_without_work(?)', [$userId])) {
+            Audit::allowed('invitation_ended', null, 'user', $userId);
+        }
+    }
+
+    /**
+     * Sets the password of someone who has none, because they are new or were reset. The token was sent to
+     * the phone, so that is verified, and nothing else. Gives no session.
+     */
     public static function accept(string $token, string $password): void
     {
         $hash = self::hash($token);

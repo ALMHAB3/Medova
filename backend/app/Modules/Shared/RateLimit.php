@@ -45,7 +45,7 @@ final class RateLimit
         $keys = $arguments = [];
 
         foreach ($limits as [$name, $whom, $max, $seconds]) {
-            $keys[] = "limit:$name:".KeyedHash::of('limit', $whom);
+            $keys[] = self::key($name, $whom);
             array_push($arguments, $max, $seconds * 1000);
         }
 
@@ -69,5 +69,22 @@ final class RateLimit
                 rescue(fn () => Redis::zrem($key, $id));
             }
         };
+    }
+
+    /** Whether the event that take has just counted was the last one allowed. */
+    public static function isFull(string $name, string $whom, int $max): bool
+    {
+        return Redis::zcard(self::key($name, $whom)) >= $max;
+    }
+
+    /** Starts the counter again. Never an error: at worst someone waits for the window to pass. */
+    public static function forget(string $name, string $whom): void
+    {
+        rescue(fn () => Redis::del(self::key($name, $whom)));
+    }
+
+    private static function key(string $name, string $whom): string
+    {
+        return "limit:$name:".KeyedHash::of('limit', $whom);
     }
 }

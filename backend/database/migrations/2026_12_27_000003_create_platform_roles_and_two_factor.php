@@ -55,7 +55,7 @@ return new class extends Migration
             alter table app.platform_roles force row level security;
             create policy platform_roles_functions on app.platform_roles to current_user using (true) with check (true);
 
-            -- A role is void while its person has no password, which is until the invitation is accepted.
+            -- A role is void while its person has no password: until the invitation is accepted, and again after a reset.
             create or replace function app.has_platform_role(p_role text) returns boolean
                 language sql stable security definer set search_path = pg_catalog, app, pg_temp
                 as $$
@@ -114,20 +114,6 @@ return new class extends Migration
                     return true;
                 end $$;
 
-            -- Holds the person's row until the caller has ended their sessions as well. Never for oneself.
-            create or replace function app.reset_two_factor(p_user_id uuid) returns boolean
-                language plpgsql security definer set search_path = pg_catalog, app, pg_temp
-                as $$
-                begin
-                    if not app.has_platform_role('administrator') or p_user_id = app.current_user_id() then
-                        return false;
-                    end if;
-                    perform from app.users where id = p_user_id for update;
-                    delete from app.two_factor_secrets where user_id = p_user_id;
-                    delete from app.two_factor_recovery_codes where user_id = p_user_id;
-                    return true;
-                end $$;
-
             -- One for each invited person: a new token replaces the earlier one. Closed to the application, as
             -- verification_codes is and for the same reason. It holds a keyed hash only.
             create table app.staff_invitations (
@@ -160,12 +146,53 @@ return new class extends Migration
                 language sql security definer set search_path = pg_catalog, app, pg_temp
                 as $$ delete from app.staff_invitations where token_hash = p_token_hash and expires_at > now() returning true $$;
 
+            -- Only of someone who has never accepted: any other email may be confirmed.
+            create or replace function app.set_invited_email(p_user_id uuid, p_email text) returns void
+                language sql security definer set search_path = pg_catalog, app, pg_temp
+                as $$
+                    update app.users set email = p_email
+                    where id = p_user_id and kind = 'staff' and password is null and phone_verified_at is null
+                $$;
+
+            -- Work is a platform role. A later migration that adds other work, such as in an institution, adds it here.
+            create or replace function app.end_invitation_without_work(p_user_id uuid) returns boolean
+                language sql security definer set search_path = pg_catalog, app, pg_temp
+                as $$
+                    delete from app.staff_invitations
+                    where user_id = p_user_id and not exists (select from app.platform_roles where user_id = p_user_id)
+                    returning true
+                $$;
+
+            -- Leaves the account as if it had been invited only now, but with its verified contacts. An invitation from
+            -- before must not work again. The first lock is that of the roles, because this makes them void: two
+            -- administrators who reset each other would otherwise leave none. The second holds the person's row until the
+            -- caller has ended their sessions as well. Never for oneself.
+            create or replace function app.reset_staff_account(p_user_id uuid) returns boolean
+                language plpgsql security definer set search_path = pg_catalog, app, pg_temp
+                as $$
+                begin
+                    lock table app.platform_roles in share row exclusive mode;
+                    if not app.has_platform_role('administrator') or p_user_id = app.current_user_id() then
+                        return false;
+                    end if;
+                    update app.users set password = null where id = p_user_id and kind = 'staff';
+                    if not found then
+                        return false;
+                    end if;
+                    delete from app.two_factor_secrets where user_id = p_user_id;
+                    delete from app.two_factor_recovery_codes where user_id = p_user_id;
+                    delete from app.staff_invitations where user_id = p_user_id;
+                    return true;
+                end $$;
+
             revoke execute on function app.has_platform_role(text), app.grant_platform_role(uuid, text), app.remove_platform_role(uuid, text),
-                app.grant_first_administrator(uuid), app.reset_two_factor(uuid), app.renew_invitation(uuid, text),
-                app.invited_user(text), app.end_invitation(text) from public;
+                app.grant_first_administrator(uuid), app.reset_staff_account(uuid), app.renew_invitation(uuid, text),
+                app.invited_user(text), app.end_invitation(text),
+                app.set_invited_email(uuid, text), app.end_invitation_without_work(uuid) from public;
             grant execute on function app.has_platform_role(text), app.grant_platform_role(uuid, text), app.remove_platform_role(uuid, text),
-                app.grant_first_administrator(uuid), app.reset_two_factor(uuid), app.renew_invitation(uuid, text),
-                app.invited_user(text), app.end_invitation(text) to medova_app;
+                app.grant_first_administrator(uuid), app.reset_staff_account(uuid), app.renew_invitation(uuid, text),
+                app.invited_user(text), app.end_invitation(text),
+                app.set_invited_email(uuid, text), app.end_invitation_without_work(uuid) to medova_app;
             SQL);
     }
 
@@ -174,8 +201,9 @@ return new class extends Migration
         DB::unprepared(<<<'SQL'
             drop table app.staff_invitations, app.platform_roles, app.two_factor_recovery_codes, app.two_factor_secrets;
             drop function app.has_platform_role(text), app.grant_platform_role(uuid, text), app.remove_platform_role(uuid, text),
-                app.grant_first_administrator(uuid), app.reset_two_factor(uuid), app.renew_invitation(uuid, text),
-                app.invited_user(text), app.end_invitation(text);
+                app.grant_first_administrator(uuid), app.reset_staff_account(uuid), app.renew_invitation(uuid, text),
+                app.invited_user(text), app.end_invitation(text),
+                app.set_invited_email(uuid, text), app.end_invitation_without_work(uuid);
 
             alter table app.personal_access_tokens drop column two_factor_passed_at;
             SQL);

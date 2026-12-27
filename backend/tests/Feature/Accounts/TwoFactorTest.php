@@ -3,6 +3,7 @@
 namespace Tests\Feature\Accounts;
 
 use App\Modules\Shared\Actor;
+use App\Modules\Shared\RateLimit;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Route;
@@ -238,7 +239,8 @@ class TwoFactorTest extends TestCase
             $response = $this->twoFactor($other, 'verify', ['code' => $right])->assertStatus(429);
             $this->assertEqualsWithDelta(900, (int) $response->headers->get('Retry-After'), 30);
         }
-        $this->assertCount(5, $this->audit('two_factor_failed'));
+        // Five wrong codes, and two that were not even compared.
+        $this->assertSame(['invalid_code' => 5, 'too_many_attempts' => 2], array_count_values($this->owner()->table('audit_logs')->where('action', 'two_factor_failed')->pluck('reason')->all()));
 
         // Someone else is not affected, and right codes are not counted.
         [, $free, $codes] = $this->enrolled('+218920000002');
@@ -256,7 +258,45 @@ class TwoFactorTest extends TestCase
 
         sort($results);
         $this->assertSame([...array_fill(0, 5, 422), ...array_fill(0, 7, 429)], $results);
-        $this->assertCount(5, $this->audit('two_factor_failed'));
+        $this->assertSame(5, $this->owner()->table('audit_logs')->where('reason', 'invalid_code')->count());
+    }
+
+    /** Whoever gets this far has the password. */
+    public function test_the_owner_hears_once_that_the_wrong_codes_are_used_up(): void
+    {
+        [$secret, $token] = $this->enrolled();
+        $wrong = fn () => $this->twoFactor($token, 'verify', ['code' => $this->wrongTotp($secret)]);
+        $this->takeNotices();
+
+        foreach (range(1, 4) as $i) {
+            $wrong()->assertStatus(422);
+        }
+        $this->assertSame([], $this->takeNotices());
+        $wrong()->assertStatus(422);
+        $this->assertSame([['sms', self::PHONE, 'two_factor_failures']], $this->takeNotices());
+
+        foreach (range(1, 3) as $i) {
+            $wrong()->assertStatus(429);
+        }
+        // Not even when one place becomes free within the same quarter of an hour.
+        RateLimit::forget('two-factor-failures', $this->owner()->table('users')->value('id'));
+        foreach (range(1, 5) as $i) {
+            $wrong()->assertStatus(422);
+        }
+        $this->assertSame([], $this->takeNotices());
+    }
+
+    public function test_right_codes_never_count_towards_the_notice(): void
+    {
+        [$secret, $token, $codes] = $this->enrolled();
+        foreach (range(1, 4) as $i) {
+            $this->twoFactor($token, 'verify', ['code' => $this->wrongTotp($secret)])->assertStatus(422);
+        }
+        $this->takeNotices();
+
+        $this->twoFactor($token, 'verify', ['code' => $codes[0]])->assertNoContent();
+
+        $this->assertSame([['sms', self::PHONE, 'recovery_code_used']], $this->takeNotices());
     }
 
     public function test_staff_still_need_two_factor_after_recovery(): void

@@ -2,6 +2,8 @@
 
 namespace App\Modules\Platform;
 
+use App\Modules\Accounts\AccountNotices;
+use App\Modules\Accounts\Invitations;
 use App\Modules\Accounts\User;
 use App\Modules\Shared\ApiError;
 use App\Modules\Shared\Audit;
@@ -20,6 +22,12 @@ final class PlatformRole
         return DB::scalar('select app.has_platform_role(?)', [$role]);
     }
 
+    /** Even while it is void. For the person or an administrator, to whom the database shows it. */
+    public static function isAssigned(User $person, string $role): bool
+    {
+        return DB::table('platform_roles')->where('user_id', $person->id)->where('role', $role)->exists();
+    }
+
     public static function grant(User $person, string $role): void
     {
         $result = DB::scalar('select app.grant_platform_role(?, ?)', [$person->id, $role]);
@@ -27,6 +35,10 @@ final class PlatformRole
 
         if ($result === 'granted') {
             Audit::allowed("platform_{$role}_granted", null, 'user', $person->id);
+
+            if ($person->isActive()) { // Otherwise the invitation tells.
+                AccountNotices::securityChanged($person, 'platform_role_granted');
+            }
         }
     }
 
@@ -39,6 +51,7 @@ final class PlatformRole
         }
         abort_unless($result === 'removed', 404);
         Audit::allowed("platform_{$role}_removed", null, 'user', $personId);
+        Invitations::endIfWithoutWork($personId);
     }
 
     /** False if there is an administrator already. Only for the command that creates the first one. */

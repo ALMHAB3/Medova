@@ -4,8 +4,8 @@ namespace Tests\Feature\Platform;
 
 use App\Modules\Platform\CreateAdministratorCommand;
 use Illuminate\Support\Facades\Log;
-use Symfony\Component\Console\Tester\CommandTester;
 use Symfony\Component\Process\Process;
+use Tests\Support\AnswersCommands;
 use Tests\Support\CommitsData;
 use Tests\Support\RegistersPatients;
 use Tests\Support\RunsInParallel;
@@ -15,13 +15,13 @@ use Tests\TestCase;
 
 class CreateAdministratorTest extends TestCase
 {
-    use CommitsData, RegistersPatients, RunsInParallel, SignsIn, SignsInStaff;
+    use AnswersCommands, CommitsData, RegistersPatients, RunsInParallel, SignsIn, SignsInStaff;
 
     private const PHONE = '0920000001';
 
     public function test_it_creates_an_administrator_who_can_log_in(): void
     {
-        [$status, $output] = $this->create([self::PHONE, self::PHONE, 'Admin@Example.com', self::PASSWORD, self::PASSWORD]);
+        [$status, $output] = $this->answer(CreateAdministratorCommand::class, [self::PHONE, self::PHONE, 'Admin@Example.com', self::PASSWORD, self::PASSWORD]);
 
         $this->assertSame(0, $status, $output);
         $row = $this->owner()->table('users')->sole();
@@ -48,9 +48,9 @@ class CreateAdministratorTest extends TestCase
         Log::forgetChannel('single');
 
         try {
-            $output = $this->create([self::PHONE, self::PHONE, 'admin@example.com', 'x 092 0000001', 'x 092 0000001'])[1];
-            $output .= $this->create([self::PHONE, self::PHONE, 'admin@example.com', self::PASSWORD, self::PASSWORD])[1];
-            $output .= $this->create([self::PHONE, self::PHONE, 'admin@example.com', self::PASSWORD, self::PASSWORD])[1].file_get_contents($file);
+            $output = $this->answer(CreateAdministratorCommand::class, [self::PHONE, self::PHONE, 'admin@example.com', 'x 092 0000001', 'x 092 0000001'])[1];
+            $output .= $this->answer(CreateAdministratorCommand::class, [self::PHONE, self::PHONE, 'admin@example.com', self::PASSWORD, self::PASSWORD])[1];
+            $output .= $this->answer(CreateAdministratorCommand::class, [self::PHONE, self::PHONE, 'admin@example.com', self::PASSWORD, self::PASSWORD])[1].file_get_contents($file);
 
             foreach (['92000', 'example.com', self::PASSWORD, 'x 092'] as $private) {
                 $this->assertStringNotContainsString($private, $output);
@@ -62,7 +62,7 @@ class CreateAdministratorTest extends TestCase
 
     public function test_spaces_around_the_password_count(): void
     {
-        $this->assertSame(0, $this->create([self::PHONE, self::PHONE, '', '  spaces count here  ', '  spaces count here  '])[0]);
+        $this->assertSame(0, $this->answer(CreateAdministratorCommand::class, [self::PHONE, self::PHONE, '', '  spaces count here  ', '  spaces count here  '])[0]);
 
         $this->staffLogin(self::PHONE, ['password' => 'spaces count here'])->assertStatus(401);
         $this->staffLogin(self::PHONE, ['password' => '  spaces count here  '])->assertOk();
@@ -70,9 +70,9 @@ class CreateAdministratorTest extends TestCase
 
     public function test_second_first_administrator_is_refused(): void
     {
-        $this->assertSame(0, $this->create([self::PHONE, self::PHONE, '', self::PASSWORD, self::PASSWORD])[0]);
+        $this->assertSame(0, $this->answer(CreateAdministratorCommand::class, [self::PHONE, self::PHONE, '', self::PASSWORD, self::PASSWORD])[0]);
 
-        $this->assertSame(1, $this->create(['0920000002', '0920000002', '', self::PASSWORD, self::PASSWORD])[0]);
+        $this->assertSame(1, $this->answer(CreateAdministratorCommand::class, ['0920000002', '0920000002', '', self::PASSWORD, self::PASSWORD])[0]);
 
         $this->assertSame([1, 1], [$this->owner()->table('users')->count(), $this->owner()->table('platform_roles')->count()]);
         $this->assertCount(1, $this->audit());
@@ -81,7 +81,7 @@ class CreateAdministratorTest extends TestCase
     public function test_two_runs_at_once_create_one(): void
     {
         $results = $this->parallel(array_map(
-            fn (string $phone) => fn () => $this->create([$phone, $phone, '', self::PASSWORD, self::PASSWORD])[0],
+            fn (string $phone) => fn () => $this->answer(CreateAdministratorCommand::class, [$phone, $phone, '', self::PASSWORD, self::PASSWORD])[0],
             ['0920000001', '0920000002', '0920000003'],
         ));
 
@@ -100,7 +100,7 @@ class CreateAdministratorTest extends TestCase
             [self::PHONE, self::PHONE, '', 'x 092 0000001', 'x 092 0000001'],
             [self::PHONE, self::PHONE, '', self::PASSWORD, self::NEW_PASSWORD],
         ] as $answers) {
-            $this->assertSame(1, $this->create($answers)[0]);
+            $this->assertSame(1, $this->answer(CreateAdministratorCommand::class, $answers)[0]);
         }
         $this->assertSame(0, $this->owner()->table('users')->count());
     }
@@ -109,7 +109,7 @@ class CreateAdministratorTest extends TestCase
     {
         $this->app['env'] = 'production';
 
-        $this->assertSame(0, $this->create([self::PHONE, self::PHONE, '', self::PASSWORD, self::PASSWORD])[0]);
+        $this->assertSame(0, $this->answer(CreateAdministratorCommand::class, [self::PHONE, self::PHONE, '', self::PASSWORD, self::PASSWORD])[0]);
     }
 
     /** A password that is piped in stands in the history of the shell. */
@@ -119,21 +119,7 @@ class CreateAdministratorTest extends TestCase
 
         $piped = new Process([PHP_BINARY, 'artisan', 'medova:create-administrator'], base_path(), input: $answers);
         $this->assertSame(1, $piped->run());
-        $this->assertSame([1, ''], [...array_slice($this->create([], ['interactive' => false]), 0, 1), trim($piped->getErrorOutput())]);
+        $this->assertSame([1, ''], [...array_slice($this->answer(CreateAdministratorCommand::class, [], ['interactive' => false]), 0, 1), trim($piped->getErrorOutput())]);
         $this->assertSame(0, $this->owner()->table('users')->count());
-    }
-
-    /**
-     * @param  list<string>  $answers
-     * @return array{int, string} status and output
-     */
-    private function create(array $answers, array $options = []): array
-    {
-        $command = app(CreateAdministratorCommand::class);
-        $command->setLaravel($this->app);
-        $tester = new CommandTester($command);
-        $tester->setInputs($answers);
-
-        return [$tester->execute([], $options), $tester->getDisplay()];
     }
 }

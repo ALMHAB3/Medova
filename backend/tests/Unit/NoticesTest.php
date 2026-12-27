@@ -12,7 +12,7 @@ class NoticesTest extends TestCase
     {
         $texts = require lang_path('ar/notices.php');
 
-        $kinds = ['account_exists', 'new_device', 'password_changed', 'password_recovered', 'phone_confirmed', 'phone_changed', 'email_confirmed', 'email_changed', 'two_factor_changed', 'two_factor_reset', 'recovery_code_used'];
+        $kinds = ['account_exists', 'new_device', 'password_changed', 'password_recovered', 'phone_confirmed', 'phone_changed', 'email_confirmed', 'email_changed', 'two_factor_changed', 'two_factor_reset', 'two_factor_failures', 'recovery_code_used', 'platform_role_granted', 'administrator_restored'];
         $this->assertSame($kinds, array_keys($texts));
         foreach ($kinds as $kind) {
             $text = AccountNotices::text($kind, 'staff');
@@ -21,6 +21,12 @@ class NoticesTest extends TestCase
             $this->assertMatchesRegularExpression('/\p{Arabic}/u', $text);
             $this->assertDoesNotMatchRegularExpression('/[:a-z0-9]/i', $text);
         }
+    }
+
+    /** Whoever could bind an app knows the password, and cannot be shut out by changing it in a session. */
+    public function test_a_new_authenticator_sends_the_owner_to_recovery_and_support(): void
+    {
+        $this->assertStringContainsString('فاستعد حسابك الآن من شاشة الدخول ثم تواصل مع الدعم', AccountNotices::text('two_factor_changed', 'staff'));
     }
 
     /** Whoever added a contact of their own can recover through it, so a new password alone does not stop them. */

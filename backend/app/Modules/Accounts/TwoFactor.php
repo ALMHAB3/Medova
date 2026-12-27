@@ -2,6 +2,7 @@
 
 namespace App\Modules\Accounts;
 
+use App\Modules\Shared\Actor;
 use App\Modules\Shared\ApiError;
 use App\Modules\Shared\Audit;
 use App\Modules\Shared\KeyedHash;
@@ -12,6 +13,7 @@ use Illuminate\Support\Facades\Crypt;
 use Illuminate\Support\Facades\DB;
 use PragmaRX\Google2FA\Google2FA;
 use stdClass;
+use Symfony\Component\HttpKernel\Exception\TooManyRequestsHttpException;
 
 /**
  * The second step of staff: a code from an authenticator app, or a recovery code. Inside Actor::run for the user, except
@@ -20,6 +22,12 @@ use stdClass;
 final class TwoFactor
 {
     private const STEP_SECONDS = 30;
+
+    private const FAILURES = 'two-factor-failures';
+
+    private const WARNINGS = 'two-factor-warnings';
+
+    private const FAILURE_SECONDS = 900;
 
     public static function isSetUp(User $user): bool
     {
@@ -93,19 +101,34 @@ final class TwoFactor
 
     /**
      * For a person who lost both the app and the recovery codes. Inside Actor::run for an administrator, which the
-     * database checks again. The person sets up a new app at the next login, with only the password.
+     * database checks again. The password goes too: whoever stole it could otherwise be the first to set up a new app.
+     * So the person starts again from an invitation, which the caller sends after the commit.
+     *
+     * @return User as it is now, for Invitations::send
      */
-    public static function reset(User $person, User $administrator): void
+    public static function reset(User $person, User $administrator): User
     {
         if ($person->id === $administrator->id) {
             throw new ApiError('own_two_factor', 'لا يمكنك إلغاء تحققك بنفسك. اطلب ذلك من مدير آخر للمنصة.', 422);
         }
 
-        // It also holds the person's row, so that no session can pass at the same moment.
-        abort_unless(DB::scalar('select app.reset_two_factor(?)', [$person->id]), 404);
+        // It also holds the person's row, so that no login, recovery or change of a contact can happen at the same moment.
+        abort_unless(DB::scalar('select app.reset_staff_account(?)', [$person->id]), 404);
+        $person = User::query()->findOrFail($person->id);
         Sessions::endAll($person);
+        self::forgetFailures($person);
         Audit::allowed('two_factor_reset', null, 'user', $person->id);
         AccountNotices::securityChanged($person, 'two_factor_reset');
+
+        return $person;
+    }
+
+    /** Inside Actor::run for the user, whose row must be locked. */
+    public static function clear(User $user): void
+    {
+        DB::table('two_factor_secrets')->where('user_id', $user->id)->update(['secret' => null, 'pending_secret' => null, 'last_used_step' => null]);
+        DB::table('two_factor_recovery_codes')->where('user_id', $user->id)->delete();
+        self::forgetFailures($user);
     }
 
     /** Returns whether an app is in use. Whoever has only the password must not put another in its place. */
@@ -127,18 +150,49 @@ final class TwoFactor
 
     /**
      * Counts a failure before anything is compared, and takes it back if the code was right. The count is not part of
-     * the transaction, so the rollback of a failed request leaves it.
+     * the transaction, so the rollback of a failed request leaves it. The lock on the user's row, which every caller
+     * holds, makes the codes of one person come one after another.
      */
     private static function check(Closure $isRight, User $user): void
     {
-        $giveBack = RateLimit::take([['two-factor-failures', $user->id, config('medova.limits.two_factor_failures_per_account_per_15_minutes'), 900]]);
+        $max = config('medova.limits.two_factor_failures_per_account_per_15_minutes');
+
+        try {
+            $giveBack = RateLimit::take([[self::FAILURES, $user->id, $max, self::FAILURE_SECONDS]]);
+        } catch (TooManyRequestsHttpException $e) {
+            Audit::denied('two_factor_failed', null, 'too_many_attempts');
+
+            throw $e;
+        }
 
         if (! $isRight()) {
             Audit::denied('two_factor_failed', null, 'invalid_code');
 
+            if (RateLimit::isFull(self::FAILURES, $user->id, $max)) {
+                // In a transaction of its own, because this one is rolled back and its messages with it.
+                Actor::afterwards(fn () => self::warnOwner($user), fn () => null);
+            }
+
             throw new ApiError('invalid_code', 'الرمز غير صحيح أو استُخدم من قبل. اكتب الرمز الظاهر الآن في تطبيق التحقق، أو انتظر الرمز التالي.', 422);
         }
         $giveBack();
+    }
+
+    /** Whoever gets as far as this step has the password. Once in a window, however many codes follow. */
+    private static function warnOwner(User $user): void
+    {
+        try {
+            RateLimit::take([[self::WARNINGS, $user->id, 1, self::FAILURE_SECONDS]]);
+        } catch (TooManyRequestsHttpException) {
+            return;
+        }
+        AccountNotices::securityChanged($user, 'two_factor_failures');
+    }
+
+    private static function forgetFailures(User $user): void
+    {
+        RateLimit::forget(self::FAILURES, $user->id);
+        RateLimit::forget(self::WARNINGS, $user->id);
     }
 
     private static function useAppCode(User $user, string $code): bool

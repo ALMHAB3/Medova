@@ -23,7 +23,7 @@ final class PlatformStaffController
         return ['staff' => PlatformRole::people()];
     }
 
-    /** The person and the role are saved even if the message cannot be delivered. It can then be sent again. */
+    /** The person and the role are saved even if the message cannot be sent. The answer says so, and invite() sends it again. */
     public function store(Request $request): JsonResponse
     {
         $data = $request->validate([
@@ -39,9 +39,8 @@ final class PlatformStaffController
 
             return [$person, PlatformRole::people($person->id)[0]];
         });
-        $this->invitations->send($person, $administrator);
 
-        return response()->json($shown, 201);
+        return response()->json($shown + ['invitation_sent' => $this->invitations->trySend($person, $administrator)], 201);
     }
 
     public function invite(Request $request, string $user): Response
@@ -63,10 +62,12 @@ final class PlatformStaffController
         return response()->noContent();
     }
 
-    public function resetTwoFactor(Request $request, string $user): Response
+    /** @return array{invitation_sent: bool} as in store() */
+    public function resetTwoFactor(Request $request, string $user): array
     {
-        TwoFactor::reset(PlatformRole::person($user), $request->user());
+        $administrator = $request->user();
+        $person = Actor::run($administrator->id, null, fn () => TwoFactor::reset(PlatformRole::person($user), $administrator));
 
-        return response()->noContent();
+        return ['invitation_sent' => $this->invitations->trySend($person, $administrator->id)];
     }
 }

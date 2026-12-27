@@ -85,7 +85,7 @@ class ProfileTest extends TestCase
         // These need a login, but start the actor's transaction themselves, because messages are never sent inside one.
         $this->assertSame([
             'POST api/v1/auth/contacts', 'POST api/v1/auth/contacts/verify',
-            'POST api/v1/admin/platform-staff', 'POST api/v1/admin/platform-staff/{user}/invitation',
+            'POST api/v1/admin/platform-staff', 'POST api/v1/admin/platform-staff/{user}/two-factor/reset', 'POST api/v1/admin/platform-staff/{user}/invitation',
         ], $withoutActor);
     }
 
