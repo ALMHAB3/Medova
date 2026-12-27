@@ -61,6 +61,8 @@ php artisan test
 
 In production, give the running application only `DB_PASSWORD`; its role, `medova_app`, is fixed in the code. Set `DB_OWNER_USERNAME` and `DB_OWNER_PASSWORD` only for the migration step. A missing value makes the connection fail; it never falls back to the other role.
 
+`medova_app` works under time limits (`server_options` in `backend/config/database.php`): 10 seconds for a transaction, a statement and the wait for a lock, 5 seconds for a transaction that does nothing. They hold for requests, queued jobs and commands; a request that meets one gets a 503 `unavailable`, and nothing of it is saved. `medova_owner` has none, so migrations are not cut off. A pooler between the application and PostgreSQL must pass these settings on.
+
 ## Start again from empty
 
 This deletes the local databases. The roles and passwords are created only when the volume is empty, so do this after changing `.env` or `infra/postgres/`.
