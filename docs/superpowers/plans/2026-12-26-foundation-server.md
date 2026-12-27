@@ -74,7 +74,7 @@ backend/
     Accounts/   registration, verification, login, devices, recovery, two-factor
     Platform/   platform roles, first administrator command
     Organizations/  organizations, contracts, rates, staff memberships
-    Records/    consent requests, consents, RecordAccess, allergies
+    Records/    consent requests and consents, RecordAccess, allergies
   database/migrations/
   routes/api.php
   tests/Feature/<Module>/, tests/Unit/, tests/Support/Actors.php
@@ -300,18 +300,32 @@ Also: `test_no_public_route_creates_an_organization`; `test_support_and_finance_
 
 ### Task 8: Consent requests and consents
 
-**Files:** Create `Records/{ConsentRequest,Consent,ConsentService,DoctorConsentController,PatientConsentController}.php`, migration `create_consents`. Test: `tests/Feature/Records/ConsentTest.php`.
+**Files:** Create `Records/{DoctorConsentController,PatientConsentController}.php`, `FileNumber::normalize`, migration `create_consents`. Test: `tests/Feature/Records/ConsentTest.php`.
 
-**Interfaces — Consumes:** `organization-role:doctor`, `Audit`. **Produces:**
-- `consent_requests(id, patient_id, doctor_user_id, organization_id, expires_at, answered_at, answer)`; `consents(id, patient_id, doctor_user_id, organization_id, granted_at, expires_at, revoked_at)`.
-- `ConsentService::DURATION_HOURS = 24`, `REQUEST_MINUTES = 15`.
-- Doctor: `POST /organization/consent-requests {file_number}` → always 202 `{"request_id","expires_at"}`; `GET /organization/consent-requests/{id}` → `pending|approved|declined|expired`.
-- Patient: `GET /me/consent-requests`, `POST /me/consent-requests/{id}/approve|decline`, `GET /me/consents`, `DELETE /me/consents/{id}`.
-- SQL `app.has_active_consent(patient uuid): boolean` — current doctor, current organization, not revoked, `now() < expires_at`, membership still active.
+**Interfaces — Consumes:** `organization-role:doctor`, `Audit`, `RateLimit`. **Produces:**
+- `consent_requests(id, patient_id null, file_number_hash, membership_id, doctor_user_id, organization_id, created_at, expires_at, answered_at, answer)` with `answer in ('approved','declined','replaced')`; `consents(id, request_id, patient_id, membership_id, doctor_user_id, organization_id, granted_at, expires_at, revoked_at)`. The database fixes 15 minutes and 24 hours, also as checks. `membership_id` is the doctor's membership at the time of the request.
+- Doctor: `POST /organization/consent-requests {file_number}` → 202 `{"request_id","expires_at"}`; `GET /organization/consent-requests/{id}` → `{"status","expires_at","patient","consent_expires_at"}`, `status` being `pending|approved|declined|expired`. `patient` is `{"id","name"}` only while the consent from this request is active, and otherwise null, also for a status `approved`.
+- Patient: `GET /me/consent-requests` → those that can still be answered: `id`, `doctor_name`, `organization`, `branch`, `expires_at`; `POST /me/consent-requests/{id}/approve|decline` → 204; `GET /me/consents` → the active ones first, then the latest, 50 together, with `status` `active|expired|revoked|ended` (`ended`: the doctor left the institution); `DELETE /me/consents/{id}` → 204.
+- Errors 422: `invalid_file_number`, `request_expired`, `already_answered`.
+- SQL `app.has_active_consent(patient uuid): boolean` — current doctor, current organization, not revoked, `clock_timestamp() < expires_at`, and the membership of the consent still at work: not ended, organization active, account with a password.
+- `FileNumber::normalize(string $typed): string` accepts Arabic digits, spaces, hyphens, small letters and a missing `MDV`.
 
-- [ ] **Step 1: Write failing tests:** `test_unknown_file_number_looks_like_a_real_one` (same status and body shape, later `expired`); `test_wrong_check_digit_is_422_before_any_lookup`; `test_consent_lasts_24_hours` (true at 23:59:59, false at 24:00:00); `test_consent_is_for_that_doctor_in_that_organization_only`; `test_request_cannot_be_approved_after_15_minutes`; `test_approving_twice_creates_one_consent`; `test_revocation_is_immediate`; `test_patient_cannot_answer_anothers_request` (404); `test_21st_request_in_an_hour_by_one_doctor_is_429`; `test_doctor_cannot_insert_a_consent_by_sql`.
+**Rules:**
+- `medova_app` has no right on either table, only on the functions. A row says whether a file number exists, so not even the doctor's own rows can be read. Nor does the application learn the patient of a request: it audits with the subject `consent_request` or `consent`, and a trigger on `audit_logs` fills in the patient and the organization. Nobody but the owner can read the audit.
+- A number that nobody has gives a stored request without a patient, with the same answer, headers, queries, limits and audit action, and nothing is queued for any number. The doctor learns that a number exists only from an answer of the patient, so `declined` tells it too. The limit on a number is common to all doctors, so a doctor refused before the fifth own request learns that others have asked for it.
+- No SMS or other message for a request: it costs, and any doctor could flood a patient with it. The request waits in `GET /me/consent-requests`; a push notice comes with the apps, and must be sent for a known number without changing the time of the answer.
+- A second request by the same doctor for the same number in the same institution replaces the open one, which the doctor then sees as `expired`, whether the number is known or not. The keyed hash of the number finds it.
+- Limits: 20 requests an hour for each doctor in all institutions together, 5 an hour for each number by all doctors together, and 20 mistyped numbers an hour for each doctor.
+- The same answer again is a 204 and changes nothing; the opposite one is `already_answered`.
+- A renewal is a new request, and its approval a consent of its own beside the old one. Revoking any consent, also an expired one, ends every active consent of that doctor in that institution. A renewal and a revocation at once both hold the patient's row, so whichever comes second counts.
+- A consent belongs to a membership, so a doctor who left and is added again has none. A suspension stops it and does not use it up: it goes on afterwards if time is left. The same holds for the reset of a doctor's account.
+- Time is `clock_timestamp()`, read after the locks, because `now()` is the start of the transaction.
+- `patient_id` is not the user id, so consents for children fit later; the functions then need to know who answers for them.
+- Not in this plan: a way for a patient to refuse one doctor for good.
+
+- [ ] **Step 1: Write failing tests:** `test_unknown_file_number_looks_like_a_real_one` (same status, headers, body shape and queries, later `expired`); `test_wrong_check_digit_is_422_before_any_lookup`; `test_consent_lasts_24_hours` (true at 23:59:59, false at 24:00:00); `test_consent_ends_also_inside_a_long_transaction`; `test_consent_is_for_that_doctor_in_that_organization_only`; `test_request_cannot_be_approved_after_15_minutes`; `test_approving_twice_creates_one_consent`; `test_revocation_is_immediate`; `test_revoking_one_consent_ends_all_of_that_doctor_there`; `test_patient_cannot_answer_anothers_request` (404); `test_21st_request_in_an_hour_by_one_doctor_is_429`; `test_6th_request_in_an_hour_for_one_file_number_is_429`; `test_a_repeated_request_takes_the_place_of_the_open_one`; `test_a_doctor_who_leaves_and_returns_needs_a_new_consent`; `test_doctor_cannot_insert_a_consent_by_sql`; `test_only_a_doctor_there_asks_and_only_the_patient_answers` (every role, by SQL); `test_the_audit_knows_the_patient_and_shows_it_to_nobody`; and in parallel: many approvals, approve and decline, approvals around the expiry, revocation and renewal, removal of the doctor and approval.
 - [ ] **Step 2:** Run → FAIL.
-- [ ] **Step 3: Implement.** The doctor's request resolves the file number inside a `SECURITY DEFINER` function that returns nothing about the patient. For an unknown number, a request row with a null patient is stored so timing and polling match. Renewal is a new request. Audit every request, answer and revocation.
+- [ ] **Step 3: Implement.** Every function is `SECURITY DEFINER`. The locks are always taken in the order patient, membership, request. Audit `consent_requested`, `consent_approved`, `consent_declined`, `consent_revoked`.
 - [ ] **Step 4:** Run → PASS. Commit.
 
 ### Task 9: The record gate, first medical data and the patient's view of who looked
@@ -319,7 +333,7 @@ Also: `test_no_public_route_creates_an_organization`; `test_support_and_finance_
 **Files:** Create `Records/{RecordAccess,Allergy,AllergyController,AccessLogController}.php`, migration `create_allergies_and_access_log`. Test: `tests/Feature/Records/{RecordAccessTest,AccessLogTest}.php`.
 
 **Interfaces — Consumes:** `app.has_active_consent`, `Audit`. **Produces:**
-- `RecordAccess::open(string $patientId, string $action): Patient` — the only way any module reads or writes a patient's record; audits `allowed`, or throws `ApiError('record_closed', …, 404)` and audits `denied`. Reason codes: `no_consent`, `consent_expired`, `consent_revoked`, `not_staff_here`.
+- `RecordAccess::open(string $patientId, string $action): Patient` — the only way any module reads or writes a patient's record; audits `allowed`, or throws `ApiError('record_closed', …, 404)` and audits `denied`. Reason codes: `no_consent`, `consent_expired`, `consent_revoked`, `not_staff_here`. The application cannot read `consents`, so the reason comes from a function that this task adds.
 - `allergies(id, patient_id, substance, reaction null, source, recorded_by, organization_id null, recorded_at, withdrawn_at null)`; `source in ('patient','doctor')`. Never deleted; a correction withdraws and adds.
 - `GET|POST /me/allergies`; `GET|POST /organization/patients/{id}/allergies`; `GET /me/access-log` (when, who, institution, action).
 
