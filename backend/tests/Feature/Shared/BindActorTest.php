@@ -8,12 +8,15 @@ use Illuminate\Auth\GenericUser;
 use Illuminate\Http\Exceptions\HttpResponseException;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\DB;
+use Illuminate\Support\Facades\Exceptions;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Route;
 use Illuminate\Support\Str;
 use PHPUnit\Framework\Attributes\DataProvider;
+use RedisException;
 use RuntimeException;
 use Tests\Support\CommitsData;
+use Tests\Support\ProbeJob;
 use Tests\TestCase;
 
 class BindActorTest extends TestCase
@@ -59,6 +62,40 @@ class BindActorTest extends TestCase
         $this->assertSame(['work_done', 'work_refused'], $this->actions());
     }
 
+    public function test_a_redirect_commits(): void
+    {
+        $this->route(fn () => redirect('/api/v1/health', 303));
+
+        $this->postJson('/api/v1/_work')->assertStatus(303);
+
+        $this->assertSame(['work_done', 'work_refused'], $this->actions());
+    }
+
+    /** The work is saved by then, so an error would make the client repeat it. */
+    public function test_a_queue_that_is_down_does_not_fail_saved_work(): void
+    {
+        Exceptions::fake();
+        config([
+            'database.redis.down' => ['host' => '127.0.0.1', 'port' => 1, 'max_retries' => 0],
+            'queue.connections.redis.connection' => 'down',
+        ]);
+        $ran = false;
+        $this->route(function () use (&$ran) {
+            ProbeJob::dispatch(self::USER)->onConnection('redis');
+            DB::afterCommit(function () use (&$ran) {
+                $ran = true;
+            });
+
+            return ['ok' => true];
+        });
+
+        $this->postJson('/api/v1/_work')->assertOk();
+
+        $this->assertTrue($ran);
+        $this->assertSame(['work_done', 'work_refused'], $this->actions());
+        Exceptions::assertReported(RedisException::class);
+    }
+
     #[DataProvider('failures')]
     public function test_a_failed_request_rolls_back_but_keeps_the_denied_entry(string $failure, int $status, string $code): void
     {
@@ -100,7 +137,7 @@ class BindActorTest extends TestCase
         })->middleware('actor');
 
         $this->getJson('/api/v1/_denied')->assertStatus(404)->assertJsonPath('error.code', 'record_closed');
-        Log::shouldHaveReceived('error')->once();
+        Log::shouldHaveReceived('error')->with('Denied audit entry not saved', ['action' => 'record_opened', 'reason' => 'invalid'])->once();
     }
 
     public function test_the_address_is_the_connection_and_not_a_forwarded_header(): void

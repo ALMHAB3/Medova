@@ -19,8 +19,11 @@ return new class extends Migration
 
             grant execute on function app.current_user_id(), app.current_organization_id() to medova_app;
 
-            -- action, subject_type and reason are codes, so they cannot carry text about a patient.
+            -- action, subject_type and reason must be constants in the code, never input: the pattern keeps out
+            -- free text, but would accept a username.
             -- No foreign keys: an entry must outlive whatever it describes.
+            -- Two limits of this table: medova_app can name any actor by SQL, and the owner can remove the
+            -- triggers. The protection against both is the copy kept off the server.
             create table app.audit_logs (
                 id uuid primary key,
                 occurred_at timestamptz not null,

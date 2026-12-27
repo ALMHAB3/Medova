@@ -3,6 +3,7 @@
 namespace App\Providers;
 
 use App\Console\SeedCommand;
+use App\Modules\Shared\TransactionCallbacks;
 use Illuminate\Database\Console\Migrations\FreshCommand;
 use Illuminate\Database\Console\Migrations\InstallCommand;
 use Illuminate\Database\Console\Migrations\MigrateCommand;
@@ -40,5 +41,7 @@ class AppServiceProvider extends ServiceProvider
         }
 
         $this->app->extend(BaseSeedCommand::class, fn ($command, $app) => new SeedCommand($app['db']));
+
+        $this->app->singleton('db.transactions', TransactionCallbacks::class);
     }
 }

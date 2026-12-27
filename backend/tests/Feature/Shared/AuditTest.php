@@ -56,6 +56,14 @@ class AuditTest extends TestCase
         );
     }
 
+    public function test_denied_entry_can_name_its_subject(): void
+    {
+        $this->asActor(fn () => Audit::denied('login_failed', null, 'wrong_password', 'user', self::OTHER));
+
+        $entry = $this->entry();
+        $this->assertSame(['user', self::OTHER, 'wrong_password'], [$entry->subject_type, $entry->subject_id, $entry->reason]);
+    }
+
     public function test_denied_entry_is_written_when_the_work_succeeds(): void
     {
         $this->asActor(function () {
@@ -128,11 +136,21 @@ class AuditTest extends TestCase
 
         $this->assertSame('no_consent', $this->entry()->reason);
         $text = file_get_contents($log);
-        $this->assertSame(1, substr_count($text, 'testing.ERROR'));
+        $this->assertSame(1, substr_count($text, 'Database error'));
+        $this->assertStringContainsString('Denied audit entry not saved {"action":"record_opened","reason":"invalid"}', $text);
         $this->assertStringContainsString('23514', $text);
         $this->assertStringContainsString(Context::get('request_id'), $text);
         $this->assertStringNotContainsString('0910000001', $text);
         $this->assertStringNotContainsString(self::PATIENT, $text);
+    }
+
+    public function test_a_lost_denied_entry_is_named_in_the_log(): void
+    {
+        $log = $this->logFile();
+
+        $this->asActor(fn () => Audit::denied('record_opened', 'not-a-uuid', 'no_consent'));
+
+        $this->assertStringContainsString('Denied audit entry not saved {"action":"record_opened","reason":"no_consent"}', file_get_contents($log));
     }
 
     public function test_audit_outside_an_actor_is_refused(): void
@@ -195,6 +213,17 @@ class AuditTest extends TestCase
             $this->assertDenied($sql);
         }
         $this->assertSame('record_opened', $this->entry()->action);
+    }
+
+    /** The refusals above can come from the trigger or a policy, which would hide a grant too many. */
+    public function test_application_may_only_insert(): void
+    {
+        $privileges = [];
+        foreach (['INSERT', 'SELECT', 'UPDATE', 'DELETE', 'TRUNCATE'] as $privilege) {
+            $privileges[$privilege] = DB::selectOne("select has_table_privilege('medova_app', 'app.audit_logs', ?) as p", [$privilege])->p;
+        }
+
+        $this->assertSame(['INSERT' => true, 'SELECT' => false, 'UPDATE' => false, 'DELETE' => false, 'TRUNCATE' => false], $privileges);
     }
 
     public function test_application_cannot_read_audit_directly(): void

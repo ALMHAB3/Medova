@@ -13,7 +13,7 @@ final class Actor
     /** Set only while its transaction is open. */
     private static ?self $current = null;
 
-    /** @var list<Closure> */
+    /** @var list<array{Closure, Closure}> */
     private array $afterwards = [];
 
     private function __construct(
@@ -34,7 +34,7 @@ final class Actor
                 throw new LogicException('Another actor is already at work.');
             }
 
-            return DB::transaction(fn () => $work());
+            return self::transaction($work);
         }
 
         if (DB::transactionLevel() > 0) {
@@ -46,12 +46,12 @@ final class Actor
 
     /**
      * Runs $work for the same actor in a new transaction once the current one has ended, committed or not.
-     * It cannot change the outcome: a failure is only reported.
+     * It cannot change the outcome: a failure is only reported, and then $failed is called.
      */
-    public static function afterwards(Closure $work): void
+    public static function afterwards(Closure $work, Closure $failed): void
     {
         self::ensureActive();
-        self::$current->afterwards[] = $work;
+        self::$current->afterwards[] = [$work, $failed];
     }
 
     public static function ensureActive(): void
@@ -64,41 +64,65 @@ final class Actor
     private function begin(Closure $work): mixed
     {
         try {
-            DB::beginTransaction();
-            self::$current = $this;
+            return self::transaction(function () use ($work) {
+                self::$current = $this;
 
-            // The casts refuse a malformed id, which would otherwise be able to look like nobody.
-            DB::select("select set_config('app.user_id', coalesce(cast(? as uuid)::text, ''), true), set_config('app.organization_id', coalesce(cast(? as uuid)::text, ''), true)", [$this->userId, $this->organizationId]);
+                // The casts refuse a malformed id, which would otherwise be able to look like nobody.
+                // app.run tells this transaction from one that the work might put in its place.
+                $settings = DB::selectOne(<<<'SQL'
+                    select set_config('app.user_id', coalesce(cast(? as uuid)::text, ''), true) as user_id,
+                        set_config('app.organization_id', coalesce(cast(? as uuid)::text, ''), true) as organization_id,
+                        set_config('app.run', gen_random_uuid()::text, true) as run
+                    SQL, [$this->userId, $this->organizationId]);
 
-            $result = $work();
+                $result = $work();
 
-            if (DB::transactionLevel() !== 1) {
-                throw new LogicException('The work ended with a different transaction open.');
-            }
+                // This query also fails if an earlier error was swallowed: COMMIT alone would silently roll back.
+                if (DB::transactionLevel() !== 1 || $settings != DB::selectOne("select current_setting('app.user_id', true) as user_id, current_setting('app.organization_id', true) as organization_id, current_setting('app.run', true) as run")) {
+                    throw new LogicException('The work ended in a different transaction or as a different actor.');
+                }
 
-            // Fails here if an earlier error was swallowed: COMMIT alone would silently roll back.
-            DB::statement('set constraints all immediate');
+                // Callbacks that run after the commit, such as queued jobs, are no longer part of this work.
+                self::$current = null;
 
-            // Callbacks that run after the commit, such as queued jobs, are no longer part of this work.
-            self::$current = null;
-            DB::commit();
-
-            return $result;
-        } catch (Throwable $e) {
-            self::$current = null;
-            DB::rollBack(0);
-
-            throw $e;
+                return $result;
+            });
         } finally {
             self::$current = null;
 
-            foreach ($this->afterwards as $afterwards) {
+            foreach ($this->afterwards as [$afterwards, $failed]) {
                 try {
                     self::run($this->userId, $this->organizationId, $afterwards);
                 } catch (Throwable $e) {
                     report($e);
+                    $failed();
                 }
             }
+        }
+    }
+
+    /** Like DB::transaction, but a rollback that fails, as on a lost connection, does not hide the original error. */
+    private static function transaction(Closure $work): mixed
+    {
+        $level = DB::transactionLevel();
+
+        try {
+            DB::beginTransaction();
+            $result = $work();
+            DB::commit();
+
+            return $result;
+        } catch (Throwable $e) {
+            try {
+                DB::rollBack($level);
+            } catch (Throwable $rollback) {
+                report($rollback);
+
+                // The state of the connection is unknown, so the next work must open a new one.
+                DB::disconnect();
+            }
+
+            throw $e;
         }
     }
 }
