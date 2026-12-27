@@ -40,8 +40,6 @@ final class Audit
     /** @return array<string, ?string> */
     private static function entry(string $outcome, string $action, ?string $patientId, ?string $reason, ?string $subjectType, ?string $subjectId): array
     {
-        $request = request();
-
         return [
             'outcome' => $outcome,
             'action' => $action,
@@ -49,8 +47,7 @@ final class Audit
             'reason' => $reason,
             'subject_type' => $subjectType,
             'subject_id' => $subjectId,
-            // Laravel invents a request from 127.0.0.1 for the console; only a real one has passed the middleware.
-            'ip' => $request->attributes->has(AssignRequestId::class) ? ($request->ip() ?: null) : null,
+            'ip' => AssignRequestId::ip(),
             // A command or job that did not come from a request gets an id of its own.
             'request_id' => Context::remember('request_id', fn () => (string) Str::uuid7()),
         ];

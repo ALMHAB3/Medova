@@ -39,7 +39,7 @@ class ErrorFormatTest extends TestCase
 
         $response = $this->post('/api/v1/_form', [], ['Accept' => $accept])->assertStatus(422)
             ->assertJsonPath('error.code', 'validation_failed')
-            ->assertJsonPath('error.fields.phone.0', 'حقل phone مطلوب.');
+            ->assertJsonPath('error.fields.phone.0', 'حقل رقم الهاتف مطلوب.');
 
         $this->assertSame(['error'], array_keys($response->json()));
         $this->assertArabic($response->json('error.message'));

@@ -158,5 +158,19 @@ return [
     'uuid' => 'يجب أن يكون :attribute معرّف UUID صحيحًا.',
 
     // Arabic field names, added with each form.
-    'attributes' => [],
+    'attributes' => [
+        'first_name' => 'الاسم الأول',
+        'father_name' => 'اسم الأب',
+        'family_name' => 'اسم العائلة',
+        'birth_date' => 'تاريخ الميلاد',
+        'sex' => 'الجنس',
+        'phone' => 'رقم الهاتف',
+        'username' => 'اسم المستخدم',
+        'email' => 'البريد الإلكتروني',
+        'password' => 'كلمة المرور',
+        'channel' => 'طريقة استلام الرمز',
+        'device_id' => 'معرّف الجهاز',
+        'challenge_id' => 'معرّف طلب التحقق',
+        'code' => 'رمز التحقق',
+    ],
 ];

@@ -44,6 +44,7 @@ return [
             'prefix' => '',
             'prefix_indexes' => true,
             'search_path' => 'app',
+            'timezone' => 'UTC', // Laravel sends times without a zone.
             'sslmode' => env('DB_SSLMODE', 'prefer'),
         ],
 
@@ -59,6 +60,7 @@ return [
             'prefix' => '',
             'prefix_indexes' => true,
             'search_path' => 'app',
+            'timezone' => 'UTC',
             'sslmode' => env('DB_SSLMODE', 'prefer'),
         ],
 

@@ -28,6 +28,10 @@ return Application::configure(basePath: dirname(__DIR__))
         $middleware->alias(['actor' => BindActor::class]);
         $middleware->prependToPriorityList(before: SubstituteBindings::class, prepend: BindActor::class);
 
+        // Deny by default: a route in routes/api.php is public only if it removes this group.
+        $middleware->group('signed-in', ['auth:sanctum', 'actor']);
+        $middleware->api(append: ['signed-in']);
+
         // There is no login page to redirect to: a guest gets the 401 error.
         $middleware->redirectGuestsTo(fn () => null);
     })

@@ -25,4 +25,10 @@ final class AssignRequestId
 
         return $response;
     }
+
+    /** The client's address. Null outside a request, where Laravel invents one from 127.0.0.1. */
+    public static function ip(): ?string
+    {
+        return request()->attributes->has(self::class) ? (request()->ip() ?: null) : null;
+    }
 }

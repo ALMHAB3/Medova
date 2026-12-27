@@ -146,8 +146,11 @@ public function test_unexpected_error_is_generic() {
 
 **Interfaces — Produces:**
 - `PhoneNumber::normalize(string $input): string` → `+2189########`, else `ApiError('invalid_phone', …, 422)`.
-- `interface CodeSender { public function send(string $channel, string $to, string $code): void; }` throwing `CodeDeliveryFailed`.
-- `VerificationCodes::issue(string $purpose, string $channel, string $to, array $payload = []): string` (returns the challenge id) and `::consume(string $challengeId, string $purpose, string $code): array` (returns the payload).
+- `interface CodeSender { public function send(string $channel, string $to, string $code): void; public function notice(string $channel, string $to, string $notice): void; }`, both throwing `CodeDeliveryFailed`. `$notice` names a message without a code, such as `account_exists`.
+- `VerificationCodes::issue(string $purpose, string $channel, string $to, array|Closure $payload = [], ?string $notice = null): string` (returns the challenge id; a closure runs only once the send limit is passed; with `$notice` that message is sent instead and no code ever fits the challenge) and `::consume(string $challengeId, string $purpose, string $code): array` (returns the payload). Neither may be called inside a transaction.
+- `FileNumber::generate(): string`, `::isValid(string $number): bool`; `Digits::toAscii(string $text): string`; `User::findByVerified(string $channel, string $contact): ?User`; `Login::issueToken(User $user, string $deviceId): string` (the device id is the token's name).
+- Routes are closed by default: every route in `routes/api.php` has the group `signed-in` (`auth:sanctum`, then `actor`) unless it is in the public group there, and a test lists the public ones.
+- `GET /me` → the user's username, masked contacts with `verified`, and `patient` (file number and names; null for staff).
 - `POST /auth/register` → 202 `{"challenge_id"}`; `POST /auth/register/verify` → 201 `{"token","patient":{"file_number"}}`.
 - Tables `users(id, username, phone, phone_verified_at, email, email_verified_at, password, kind)` with `kind in ('patient','staff')`; `patients(id, user_id null, file_number, first_name, father_name, family_name, birth_date, sex)`; `verification_codes`.
 
@@ -164,12 +167,12 @@ public static function sameNumber(): array {
 ```
 Feature tests: `test_no_user_exists_before_verification`; `test_verified_channel_only_is_marked` (code by email leaves `phone_verified_at` null); `test_taken_phone_gives_same_202_as_new_phone` and its owner receives a notice instead of a code; `test_taken_username_is_422_username_taken`; `test_two_simultaneous_same_username_create_one_user` (second → 422, two connections); `test_sixth_wrong_code_kills_challenge` (over HTTP, and the right code is then refused too); `test_parallel_wrong_codes_never_compare_more_than_five` (several connections); `test_code_works_once`; `test_expired_code_is_refused`; `test_day_before_16th_birthday_is_refused_and_birthday_is_accepted`; `test_failed_delivery_returns_503_and_does_not_count` (`error.code` = `delivery_failed`); `test_patient_sees_only_own_patient_row`.
 - [ ] **Step 2:** Run → FAIL.
-- [ ] **Step 3: Implement.** Pending registration data lives encrypted in the challenge payload, with the password already hashed. Unique indexes: `username`; `phone where phone_verified_at is not null`; `lower(email) where email_verified_at is not null`; map violations to `ApiError`. `users` has no RLS, but only the Accounts module queries it. `patients` RLS: select, insert and update where `user_id = app.current_user_id()`; verification runs the insert through `Actor::run($newUserId, null, …)`. The register and verify routes do not carry `actor`.
+- [ ] **Step 3: Implement.** Pending registration data lives encrypted in the challenge payload, with the password already hashed. Unique indexes: `username`; `phone where phone_verified_at is not null`; `lower(email) where email_verified_at is not null`; map violations to `ApiError` (`username_taken`, `contact_taken`). Only the contact that receives the code is checked for an owner. `verification_codes` is closed to `medova_app`, which reaches it only through `SECURITY DEFINER` functions, by challenge id. The update policy on `patients` has no effect until a later form grants the columns. `users` has no RLS, but only the Accounts module queries it. `patients` RLS: select, insert and update where `user_id = app.current_user_id()`; verification runs the insert through `Actor::run($newUserId, null, …)`. The register and verify routes do not carry `actor`.
 - [ ] **Step 4:** Run → PASS. Commit.
 
 ### Task 4: Login, devices and recovery
 
-**Files:** Create `Accounts/{SessionController,Login,KnownDevices,RecoveryController,Recovery,AccountNotices}.php`, migration `create_sessions_and_devices`. Test: `tests/Feature/Accounts/{LoginTest,RecoveryTest}.php`.
+**Files:** Extend `Accounts/Login.php`; create `Accounts/{SessionController,KnownDevices,RecoveryController,Recovery,AccountNotices}.php`, migration `create_sessions_and_devices`. Test: `tests/Feature/Accounts/{LoginTest,RecoveryTest}.php`.
 
 **Interfaces — Consumes:** `VerificationCodes`, `PhoneNumber`, `CodeSender`. **Produces:**
 - `POST /auth/login {login, password, device_id}` → 200 `{"token"}`, plus a `new_device` notice when the device is unknown; `POST /auth/logout`; `GET /auth/sessions`; `DELETE /auth/sessions/{id}`.

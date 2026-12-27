@@ -3,6 +3,10 @@
 namespace App\Providers;
 
 use App\Console\SeedCommand;
+use App\Modules\Accounts\CodeSender;
+use App\Modules\Accounts\LogCodeSender;
+use App\Modules\Accounts\PersonalAccessToken;
+use App\Modules\Accounts\User;
 use App\Modules\Shared\TransactionCallbacks;
 use Illuminate\Database\Console\Migrations\FreshCommand;
 use Illuminate\Database\Console\Migrations\InstallCommand;
@@ -13,7 +17,9 @@ use Illuminate\Database\Console\Migrations\RollbackCommand;
 use Illuminate\Database\Console\Migrations\StatusCommand;
 use Illuminate\Database\Console\Seeds\SeedCommand as BaseSeedCommand;
 use Illuminate\Database\Console\WipeCommand;
+use Illuminate\Database\Eloquent\Relations\Relation;
 use Illuminate\Support\ServiceProvider;
+use Laravel\Sanctum\Sanctum;
 
 class AppServiceProvider extends ServiceProvider
 {
@@ -43,5 +49,14 @@ class AppServiceProvider extends ServiceProvider
         $this->app->extend(BaseSeedCommand::class, fn ($command, $app) => new SeedCommand($app['db']));
 
         $this->app->singleton('db.transactions', TransactionCallbacks::class);
+
+        // It refuses to start in production, where a real provider must take its place.
+        $this->app->bind(CodeSender::class, LogCodeSender::class);
+    }
+
+    public function boot(): void
+    {
+        Relation::enforceMorphMap(['user' => User::class]);
+        Sanctum::usePersonalAccessTokenModel(PersonalAccessToken::class);
     }
 }
