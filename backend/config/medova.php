@@ -5,6 +5,8 @@ return [
         'minimum_age' => 16,
     ],
 
+    'page_size' => 50, // Of the lists that come in pages.
+
     // What belongs to an account or destination, and the password failures of a client, are counted apart for patients and
     // staff. The requests and sends of a client are counted together. A client is one address, which a mobile network
     // may share among many customers.

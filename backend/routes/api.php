@@ -7,6 +7,7 @@ use App\Modules\Accounts\RecoveryController;
 use App\Modules\Accounts\RegistrationController;
 use App\Modules\Accounts\SessionController;
 use App\Modules\Accounts\TwoFactorController;
+use App\Modules\Organizations\OrganizationController;
 use App\Modules\Platform\PlatformStaffController;
 use App\Modules\Shared\Http\LimitPublicRequests;
 use Illuminate\Support\Facades\Route;
@@ -51,15 +52,27 @@ Route::group(['accounts' => ['staff']], function () {
         Route::post('/auth/two-factor/verify', [TwoFactorController::class, 'verify']);
     });
 
-    Route::prefix('/admin')->middleware('platform-role:administrator')->whereUuid('user')->group(function () {
+    Route::prefix('/admin')->middleware('platform-role:administrator')->whereUuid(['user', 'organization'])->group(function () {
         Route::get('/platform-staff', [PlatformStaffController::class, 'index']);
         Route::delete('/platform-staff/{user}/roles/{role}', [PlatformStaffController::class, 'removeRole']);
+
+        Route::post('/organizations', [OrganizationController::class, 'store']);
+        Route::post('/organizations/{organization}/contracts', [OrganizationController::class, 'replaceContract']);
+        Route::post('/organizations/{organization}/manager', [OrganizationController::class, 'replaceManager']);
+        Route::post('/organizations/{organization}/suspend', [OrganizationController::class, 'suspend']);
+        Route::post('/organizations/{organization}/reactivate', [OrganizationController::class, 'reactivate']);
 
         // As above.
         Route::withoutMiddleware('actor')->group(function () {
             Route::post('/platform-staff', [PlatformStaffController::class, 'store']);
             Route::post('/platform-staff/{user}/two-factor/reset', [PlatformStaffController::class, 'resetTwoFactor']);
             Route::post('/platform-staff/{user}/invitation', [PlatformStaffController::class, 'invite']);
+            Route::post('/organizations/{organization}/invitation', [OrganizationController::class, 'invite']);
         });
+    });
+
+    Route::prefix('/admin')->middleware('platform-role:administrator,finance')->whereUuid('organization')->group(function () {
+        Route::get('/organizations', [OrganizationController::class, 'index']);
+        Route::get('/organizations/{organization}', [OrganizationController::class, 'show']);
     });
 });

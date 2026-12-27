@@ -7,7 +7,6 @@ use App\Modules\Shared\RateLimit;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Route;
-use Illuminate\Support\Str;
 use PHPUnit\Framework\Attributes\TestWith;
 use Tests\Support\CommitsData;
 use Tests\Support\RegistersPatients;
@@ -395,7 +394,7 @@ class TwoFactorTest extends TestCase
         foreach (Route::getRoutes() as $route) {
             $accounts = $route->getAction('accounts');
             if ($accounts !== null && ($kind === null || in_array($kind, $accounts))) {
-                $routes[] = [$route->methods()[0], '/'.preg_replace_callback('/\{(\w+)}/', fn ($m) => $m[1] === 'role' ? 'support' : (string) Str::uuid7(), $route->uri())];
+                $routes[] = [$route->methods()[0], '/'.preg_replace_callback('/\{(\w+)}/', fn ($m) => $m[1] === 'role' ? 'support' : '01900000-0000-7000-8000-0000000000ff', $route->uri())];
             }
         }
 

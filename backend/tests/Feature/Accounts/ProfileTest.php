@@ -86,6 +86,7 @@ class ProfileTest extends TestCase
         $this->assertSame([
             'POST api/v1/auth/contacts', 'POST api/v1/auth/contacts/verify',
             'POST api/v1/admin/platform-staff', 'POST api/v1/admin/platform-staff/{user}/two-factor/reset', 'POST api/v1/admin/platform-staff/{user}/invitation',
+            'POST api/v1/admin/organizations/{organization}/invitation',
         ], $withoutActor);
     }
 

@@ -95,6 +95,13 @@ final class Invitations
         return $pending;
     }
 
+    /** Inside Actor::run, for people who are invited together with other work: a queued job sends once that is saved. */
+    public static function sendAfterCommit(User $user): void
+    {
+        Actor::ensureActive();
+        SendInvitation::dispatch($user->id, DB::scalar('select app.current_user_id()'));
+    }
+
     /**
      * For a success that stands without the message: false if it could not be sent, or if there was nothing to accept.
      * Then send() can be called again, and tells what is wrong.
