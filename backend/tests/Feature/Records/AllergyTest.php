@@ -2,6 +2,7 @@
 
 namespace Tests\Feature\Records;
 
+use App\Modules\Records\RecordAccess;
 use App\Modules\Shared\Actor;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
@@ -30,10 +31,10 @@ class AllergyTest extends TestCase
         $id = $this->add($patient, 'بنسلين', 'طفح جلدي')->assertStatus(201)->json('id');
 
         $shown = $this->as($patient)->getJson(self::MINE)->assertOk()->assertJsonCount(1, 'allergies')->json();
-        $this->assertSame(['status' => 'listed', 'none_known' => [], 'withdrawn' => []], array_diff_key($shown, ['allergies' => 0]));
+        $this->assertEquals(['status' => 'listed', 'none_known' => [], 'withdrawn' => [], 'withdrawn_total' => 0], array_diff_key($shown, ['allergies' => 0]));
         $this->assertSame(['id' => $id, 'substance' => 'بنسلين', 'reaction' => 'طفح جلدي', 'source' => 'patient', 'author' => null, 'organization' => null, 'can_withdraw' => true], array_diff_key($shown['allergies'][0], ['recorded_at' => 0]));
         $this->assertEqualsWithDelta(0, now()->diffInSeconds($shown['allergies'][0]['recorded_at']), 5);
-        $this->as($other)->getJson(self::MINE)->assertExactJson(['status' => 'not_recorded', 'allergies' => [], 'none_known' => [], 'withdrawn' => []]);
+        $this->as($other)->getJson(self::MINE)->assertExactJson(['status' => 'not_recorded', 'allergies' => [], 'none_known' => [], 'withdrawn' => [], 'withdrawn_total' => 0]);
         // Reading the own record is no news to anyone. A change is written down.
         $this->assertSame([['allowed', 'allergy_added', $patient->id, $this->patientId($patient)]], $this->audit('allerg%'));
     }
@@ -66,7 +67,7 @@ class AllergyTest extends TestCase
 
         $this->as($patient)->postJson(self::MINE.'/none-known')->assertStatus(201);
         $this->assertSame(['none_known', 'none_known'], $status());
-        $this->as($doctor)->getJson($url)->assertJsonPath('none_known.0.source', 'patient')->assertJsonPath('none_known.0.can_withdraw', false)->assertJsonMissingPath('none_known.0.substance')->assertJsonMissingPath('withdrawn');
+        $this->as($doctor)->getJson($url)->assertJsonPath('none_known.0.source', 'patient')->assertJsonPath('none_known.0.can_withdraw', false)->assertJsonMissingPath('none_known.0.substance')->assertJsonPath('withdrawn', []);
         // The doctor has asked as well. Each may say it once.
         $this->as($doctor)->postJson("$url/none-known")->assertStatus(201);
         $this->as($doctor)->postJson("$url/none-known")->assertStatus(422)->assertJsonPath('error.code', 'already_recorded');
@@ -81,7 +82,7 @@ class AllergyTest extends TestCase
         }
 
         // Nobody has said "none" since, so it is unknown again.
-        $this->withdraw($patient, $added)->assertNoContent();
+        $this->withdraw($patient, $added)->assertOk();
         $this->assertSame(['not_recorded', 'not_recorded'], $status());
     }
 
@@ -101,8 +102,8 @@ class AllergyTest extends TestCase
         $this->as($doctor)->postJson($url, ['substance' => 'أسبرين', 'reaction' => 'ضيق تنفس'])->assertStatus(201);
         $colleague = Actors::doctor();
         $this->consent($colleague, $patient);
-        $this->as($colleague)->postJson($url, ['substance' => 'اسبرين', 'reaction' => 'طفح'])->assertStatus(422)->assertJsonPath('error.code', 'already_recorded');
-        $this->as($patient)->getJson(self::MINE)->assertJsonCount(3, 'allergies');
+        $this->as($colleague)->postJson($url, ['substance' => 'اسبرين', 'reaction' => 'طفح'])->assertStatus(201);
+        $this->as($patient)->getJson(self::MINE)->assertJsonCount(4, 'allergies');
     }
 
     public function test_doctor_cannot_change_entry_written_by_patient(): void
@@ -113,25 +114,23 @@ class AllergyTest extends TestCase
         $byPatient = $this->add($patient, 'بنسلين')->json('id');
         $byColleague = $this->as($colleague)->postJson($url, ['substance' => 'أسبرين'])->json('id');
         $own = $this->as($doctor)->postJson($url, ['substance' => 'لاتكس'])->json('id');
+        $record = $this->patientId($patient);
 
         foreach ([$byPatient, $byColleague] as $id) {
             $this->as($doctor)->deleteJson("$url/$id")->assertStatus(422)->assertJsonPath('error.code', 'not_your_entry');
             $this->as($doctor)->postJson($url, ['substance' => 'سلفا', 'replaces' => $id])->assertStatus(422)->assertJsonPath('error.code', 'not_your_entry');
-            $this->assertSame(0, $this->attempt($doctor, fn () => DB::table('allergies')->where('id', $id)->update(['withdrawn_at' => now()])));
-            foreach (['substance', 'recorded_by', 'withdrawn_by', 'source', 'recorded_at'] as $column) {
-                $this->assertSame('42501', $this->attempt($doctor, fn () => DB::table('allergies')->where('id', $id)->update([$column => null])), $column);
-            }
+            $this->assertFalse($this->attempt($doctor, fn () => RecordAccess::open($record, RecordAccess::ALLERGY_WITHDRAWN, fn () => DB::scalar('select app.withdraw_allergy(?, ?)', [$record, $id]))));
         }
         foreach ([$byColleague, $own] as $id) {
             $this->withdraw($patient, $id)->assertStatus(422)->assertJsonPath('error.code', 'not_your_entry');
-            $this->assertSame(0, $this->attempt($patient, fn () => DB::table('allergies')->where('id', $id)->update(['withdrawn_at' => now()])));
+            $this->assertFalse($this->attempt($patient, fn () => DB::scalar('select app.withdraw_allergy(?, ?)', [$record, $id])));
         }
 
         $this->as($doctor)->deleteJson("$url/$own")->assertNoContent();
         $this->as($doctor)->deleteJson("$url/$own")->assertNoContent(); // The first answer may have been lost.
         $this->as($doctor)->getJson($url)->assertJsonCount(2, 'allergies');
         $this->as($patient)->getJson(self::MINE)->assertJsonPath('withdrawn.0.id', $own)->assertJsonPath('withdrawn.0.can_withdraw', false);
-        $this->assertCount(2, $this->audit('allergy_withdrawn')); // Every opening of the record, also when nothing was left to change.
+        $this->assertCount(1, $this->audit('allergy_withdrawn'));
     }
 
     public function test_an_entry_is_reached_only_under_its_own_patient(): void
@@ -147,6 +146,123 @@ class AllergyTest extends TestCase
             $this->add($other, 'سلفا', null, $target)->assertStatus(404);
         }
         $this->assertNull($this->owner()->table('allergies')->where('id', $id)->value('withdrawn_at'));
+    }
+
+    /** The most dangerous confusion: two open records, and the entries of one under the name of the other. */
+    public function test_a_doctor_with_two_open_records_sees_each_by_itself(): void
+    {
+        [$doctor, $first, $url] = $this->opened();
+        $second = Actors::patient();
+        $this->consent($doctor, $second);
+        $other = "/api/v1/organization/patients/{$this->patientId($second)}/allergies";
+        $this->add($first, 'بنسلين')->assertStatus(201);
+        $this->withdraw($first, $this->add($first, 'لاتكس')->json('id'));
+        $this->as($doctor)->getJson($other)->assertJsonPath('status', 'not_recorded')->assertJsonPath('withdrawn', []);
+
+        $this->as($second)->postJson(self::MINE.'/none-known')->assertStatus(201);
+        $this->as($doctor)->getJson($url)->assertJsonPath('status', 'listed')->assertJsonPath('none_known', []);
+        $this->withdraw($second, $this->add($second, 'أسبرين')->json('id'));
+        $this->add($second, 'سلفا')->assertStatus(201);
+
+        foreach ([[$url, 'بنسلين', 'لاتكس'], [$other, 'سلفا', 'أسبرين']] as [$path, $active, $withdrawn]) {
+            $shown = $this->as($doctor)->getJson($path)->assertOk()->json();
+            $this->assertSame([[$active], [$withdrawn]], [array_column($shown['allergies'], 'substance'), array_column($shown['withdrawn'], 'substance')]);
+        }
+    }
+
+    /** "None known" after a withdrawn allergy must make the doctor ask. */
+    public function test_the_doctor_also_sees_what_was_withdrawn_by_whom_and_when(): void
+    {
+        [$doctor, $patient, $url] = $this->opened();
+        $id = $this->add($patient, 'بنسلين', 'طفح')->json('id');
+        $answer = $this->withdraw($patient, $id)->assertOk()->json();
+        $this->assertSame(['message'], array_keys($answer));
+        $this->assertStringContainsString('يبقى ظاهرًا', $answer['message']);
+        $this->as($patient)->postJson(self::MINE.'/none-known')->assertStatus(201);
+        $own = $this->as($doctor)->postJson($url, ['substance' => 'أسبرين'])->json('id'); // Ends the statement, which is no allergy.
+        $this->as($doctor)->deleteJson("$url/$own")->assertNoContent();
+        $this->as($patient)->postJson(self::MINE.'/none-known')->assertStatus(201);
+
+        $shown = $this->as($doctor)->getJson($url)->assertOk()->assertJsonPath('status', 'none_known')->assertJsonPath('allergies', [])->assertJsonPath('withdrawn_total', 2)->json('withdrawn');
+
+        $this->assertSame([['أسبرين', 'doctor', 'doctor'], ['بنسلين', 'patient', 'patient']], array_map(fn (array $entry) => [$entry['substance'], $entry['source'], $entry['withdrawn_by']], $shown));
+        $this->assertEqualsWithDelta(0, now()->diffInSeconds($shown[1]['withdrawn_at']), 5);
+        $this->assertFalse($shown[0]['can_withdraw']);
+        $mine = $this->as($patient)->getJson(self::MINE)->assertJsonCount(3, 'withdrawn')->assertJsonPath('withdrawn_total', 3)->json('withdrawn');
+        $this->assertSame(['doctor', 'doctor', 'patient'], array_column($mine, 'withdrawn_by'));
+    }
+
+    public function test_who_states_that_none_is_known_is_in_the_audit(): void
+    {
+        [$doctor, $patient, $url] = $this->opened();
+        $id = $this->patientId($patient);
+
+        $this->as($patient)->postJson(self::MINE.'/none-known')->assertStatus(201);
+        $own = $this->as($doctor)->postJson("$url/none-known")->assertStatus(201)->json('id');
+        $byPatient = $this->as($patient)->getJson(self::MINE)->json('none_known.1.id');
+        $this->as($doctor)->deleteJson("$url/$byPatient")->assertStatus(422)
+            ->assertJsonPath('error.code', 'not_your_entry')->assertJsonPath('error.message', fn (string $message) => ! str_contains($message, 'هذه الحساسية'));
+        $this->as($doctor)->deleteJson("$url/$own")->assertNoContent();
+
+        $this->assertSame([['no_allergies_stated', $patient->id], ['no_allergies_stated', $doctor->id], ['allergies_read', $doctor->id], ['allergy_withdrawn', $doctor->id]], array_map(fn (array $entry) => [$entry[1], $entry[2]], $this->audit('%allerg%')));
+        $this->assertSame([$id], $this->owner()->table('audit_logs')->where('action', 'like', '%allerg%')->distinct()->pluck('patient_id')->all());
+        $this->as($patient)->getJson('/api/v1/me/access-log')->assertJsonPath('entries.0.action', 'سحب تسجيلًا كتبه في ملفك');
+    }
+
+    public function test_a_repeated_withdrawal_is_only_a_look(): void
+    {
+        [$doctor, $patient, $url] = $this->opened();
+        $id = $this->as($doctor)->postJson($url, ['substance' => 'لاتكس'])->json('id');
+
+        foreach (range(1, 2) as $i) {
+            $this->as($doctor)->deleteJson("$url/$id")->assertNoContent();
+        }
+
+        $this->assertSame(['allergy_added', 'allergy_withdrawn', 'allergies_read'], array_column($this->audit('allerg%'), 1));
+    }
+
+    /** Each doctor who says so says it for themselves, and it stays when the other withdraws. */
+    public function test_a_second_doctor_confirms_with_an_entry_of_their_own(): void
+    {
+        [$doctor, $patient, $url] = $this->opened();
+        $colleague = Actors::doctor();
+        $this->consent($colleague, $patient);
+        $id = $this->as($doctor)->postJson($url, ['substance' => 'بنسلين'])->json('id');
+
+        $this->as($colleague)->postJson($url, ['substance' => 'بنسلين'])->assertStatus(201);
+        $this->as($colleague)->postJson($url, ['substance' => 'بنسلين'])->assertStatus(422)->assertJsonPath('error.code', 'already_recorded');
+        $this->as($doctor)->deleteJson("$url/$id")->assertNoContent();
+
+        $this->as($patient)->getJson(self::MINE)->assertJsonPath('status', 'listed')->assertJsonCount(1, 'allergies');
+    }
+
+    /** One corrects the own statement that none is known while someone else adds an allergy, which ends that statement too. */
+    public function test_correcting_a_statement_while_an_allergy_is_added_is_no_deadlock(): void
+    {
+        [$doctor, $patient, $url] = $this->opened();
+        $none = $this->as($patient)->postJson(self::MINE.'/none-known')->json('id');
+
+        // The advisory lock is held until both are under way, and then given to whoever is first.
+        [, $added, $corrected] = $this->parallel([
+            fn () => $this->owner()->transaction(function () use ($patient) {
+                $this->owner()->select("select pg_advisory_xact_lock(hashtextextended('allergies:' || ?, 0))", [$this->owner()->table('patients')->where('user_id', $patient->id)->value('id')]);
+                usleep(700_000);
+            }),
+            function () use ($doctor, $url) {
+                usleep(200_000);
+
+                return $this->as($doctor)->postJson($url, ['substance' => 'أسبرين'])->status();
+            },
+            function () use ($patient, $none) {
+                usleep(400_000);
+
+                return $this->add($patient, 'بنسلين', null, $none)->status();
+            },
+        ]);
+
+        $this->assertSame(201, $added);
+        $this->assertContains($corrected, [201, 422]);
+        $this->as($patient)->getJson(self::MINE)->assertJsonPath('none_known', [])->assertJsonPath('status', 'listed');
     }
 
     public function test_a_correction_withdraws_and_adds_at_once_or_does_neither(): void
@@ -214,19 +330,36 @@ class AllergyTest extends TestCase
             $people[$role] = Actors::{$role}();
             $people["$role in A"] = $people[$role]->in($a);
         }
-        $row = ['patient_id' => $id, 'kind' => 'allergy', 'substance' => 'سلفا'];
+        $entry = $this->owner()->table('allergies')->value('id');
 
         foreach ($people as $who => $person) {
             $isOpen = in_array($who, ['doctor', 'patient'], true);
-            $this->assertSame($isOpen ? 2 : 0, $this->attempt($person, fn () => DB::table('allergies')->count()), "$who reads");
-            $this->assertSame($isOpen ? 1 : 0, $this->attempt($person, fn () => DB::update('update allergies set withdrawn_at = now()')), "$who withdraws");
-            $this->assertSame($isOpen ? 1 : '42501', $this->attempt($person, fn () => (int) DB::table('allergies')->insert($row)), "$who adds");
+            // As whoever can open the record has it. The others have nothing that they could open.
+            $try = fn (string $sql, array $values) => $this->attempt($person, function () use ($person, $id, $sql, $values) {
+                $person->organization === null || $person->id === '' || DB::select("select app.open_record(?, 'allergies')", [$id]);
+
+                return count(DB::select($sql, $values));
+            });
+            $this->assertSame($isOpen ? 2 : 'MR001', $try('select * from app.allergies_of(?)', [$id]), "$who reads");
+            $this->assertSame($isOpen ? 1 : 'MR001', $try("select app.add_allergy(?, 'allergy', 'سلفا', null)", [$id]), "$who adds");
+            $this->assertSame($isOpen ? 1 : 'MR001', $try('select app.withdraw_allergy(?, ?)', [$id, $entry]), "$who withdraws");
             // Without the right to it, not even whether there are any.
-            $this->assertSame($isOpen ? 'AL001' : '42501', $this->attempt($person, fn () => (int) DB::table('allergies')->insert(['patient_id' => $id, 'kind' => 'none_known'])), "$who states none");
-            foreach (['source' => 'doctor', 'recorded_by' => $doctor->id, 'organization_id' => $a, 'author_name' => 'x', 'withdrawn_at' => now()] as $column => $value) {
-                $this->assertSame('42501', $this->attempt($person, fn () => (int) DB::table('allergies')->insert($row + [$column => $value])), "$who gives $column");
+            $this->assertSame($isOpen ? 'AL001' : 'MR001', $try("select app.add_allergy(?, 'none_known', null, null)", [$id]), "$who states none");
+            // The note alone, which the application could write, opens nothing.
+            $this->assertSame($isOpen ? 2 : 'MR001', $this->attempt($person, function () use ($id) {
+                DB::select("select set_config('app.open_record', ?, true)", ["$id:allergies"]);
+
+                return count(DB::select('select * from app.allergies_of(?)', [$id]));
+            }), "$who writes the note");
+            // Another part, or another patient, is another record.
+            foreach (["$id:basics", Str::uuid7().':allergies', $id, ''] as $note) {
+                $this->assertSame($who === 'patient' ? 2 : 'MR001', $this->attempt($person, function () use ($id, $note) {
+                    DB::select("select set_config('app.open_record', ?, true)", [$note]);
+
+                    return count(DB::select('select * from app.allergies_of(?)', [$id]));
+                }), "$who with the note '$note'");
             }
-            foreach (['delete from allergies', 'truncate allergies', "update allergies set substance = 'xx'"] as $sql) {
+            foreach (['select 1 from allergies', "update allergies set substance = 'xx'", 'update allergies set withdrawn_at = now()', 'delete from allergies', 'truncate allergies', 'insert into allergies default values', "select app.record_row(null, 'allergies')", "select app.require_record(null, 'allergies')"] as $sql) {
                 $this->assertSame('42501', $this->attempt($person, fn () => DB::statement($sql)), "$who: $sql");
             }
             if (! $isOpen && $person->id !== '') {
@@ -244,7 +377,7 @@ class AllergyTest extends TestCase
         $patient = Actors::patient();
         $id = $this->add($patient, 'بنسلين')->json('id');
         $withdrawn = $this->add($patient, 'أسبرين')->json('id');
-        $this->withdraw($patient, $withdrawn)->assertNoContent();
+        $this->withdraw($patient, $withdrawn)->assertOk();
         $refused = function (string $sql) {
             try {
                 $this->owner()->statement($sql);
@@ -267,11 +400,40 @@ class AllergyTest extends TestCase
     {
         [$doctor, $patient, $url] = $this->opened();
         $id = $this->patientId($patient);
-        Actor::run($patient->id, null, fn () => array_map(fn (int $i) => DB::table('allergies')->insert(['patient_id' => $id, 'kind' => 'allergy', 'substance' => "مادة $i"]), range(1, 100)));
+        Actor::run($patient->id, null, fn () => array_map(fn (int $i) => $this->allergy($id, "مادة $i"), range(1, 100)));
 
         $this->add($patient, 'بنسلين')->assertStatus(422)->assertJsonPath('error.code', 'too_many_allergies');
         $this->as($doctor)->postJson($url, ['substance' => 'بنسلين'])->assertStatus(201);
         $this->as($doctor)->getJson($url)->assertJsonCount(101, 'allergies');
+    }
+
+    public function test_only_active_own_entries_count_for_the_most_a_patient_may_have(): void
+    {
+        [$doctor, $patient, $url] = $this->opened();
+        $id = $this->patientId($patient);
+        Actor::run($patient->id, null, fn () => array_map(fn (int $i) => $this->allergy($id, "مادة $i"), range(1, 99)));
+        $this->as($doctor)->postJson($url, ['substance' => 'لاتكس'])->assertStatus(201);
+        $last = $this->add($patient, 'بنسلين')->assertStatus(201)->json('id');
+        $this->add($patient, 'أسبرين')->assertStatus(422);
+
+        $this->withdraw($patient, $last)->assertSuccessful();
+
+        $this->add($patient, 'أسبرين')->assertStatus(201);
+    }
+
+    /** Withdrawals and statements are changes too. */
+    public function test_every_kind_of_change_counts_for_the_limit(): void
+    {
+        config(['medova.limits.own_record_changes_per_patient_per_hour' => 3]);
+        $patient = Actors::patient();
+
+        $none = $this->as($patient)->postJson(self::MINE.'/none-known')->assertStatus(201)->json('id');
+        $this->withdraw($patient, $none)->assertSuccessful();
+        $this->withdraw($patient, $none)->assertSuccessful();
+
+        $this->withdraw($patient, $none)->assertStatus(429);
+        $this->add($patient, 'بنسلين')->assertStatus(429);
+        $this->as($patient)->postJson(self::MINE.'/none-known')->assertStatus(429);
     }
 
     public function test_61st_change_of_a_patient_in_an_hour_is_429(): void
@@ -303,7 +465,7 @@ class AllergyTest extends TestCase
         $patient = Actors::patient();
         $id = $this->add($patient, 'بنسلين')->json('id');
 
-        $this->assertSame([204, 204, 204, 204], $this->parallel(array_fill(0, 4, fn () => $this->withdraw($patient, $id)->status())));
+        $this->assertSame([200, 200, 200, 200], $this->parallel(array_fill(0, 4, fn () => $this->withdraw($patient, $id)->status())));
 
         $this->assertCount(1, $this->audit('allergy_withdrawn'));
     }
@@ -329,13 +491,17 @@ class AllergyTest extends TestCase
     {
         [$doctor, $patient] = $this->opened();
         [$id, $other] = [$this->patientId($patient), Actors::patient()];
-        $add = fn ($db) => $db->table('allergies')->insert(['patient_id' => $id, 'kind' => 'allergy', 'substance' => 'بنسلين']);
-        $none = fn ($db) => $db->table('allergies')->insert(['patient_id' => $id, 'kind' => 'none_known']);
+        $add = function ($db) use ($id) {
+            $db->select("select app.open_record(?, 'allergies')", [$id]);
+
+            return $db->select("select app.add_allergy(?, 'allergy', 'بنسلين', null)", [$id]);
+        };
+        $none = fn ($db, ?string $of = null) => $db->select("select app.add_allergy(?, 'none_known', null, null)", [$of ?? $id]);
 
         $this->assertSame('55P03', $this->whileOpen($doctor, $add, $patient, $none));
         $this->assertSame('55P03', $this->whileOpen($patient, $none, $doctor, $add));
         $otherId = $this->patientId($other);
-        $this->assertTrue($this->whileOpen($doctor, $add, $other, fn ($db) => $db->table('allergies')->insert(['patient_id' => $otherId, 'kind' => 'none_known'])));
+        $this->assertCount(1, $this->whileOpen($doctor, $add, $other, fn ($db) => $none($db, $otherId)));
     }
 
     /** The locks of the consent, of the patient and of the entries in all orders: nobody waits for ever. */

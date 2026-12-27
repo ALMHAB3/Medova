@@ -46,6 +46,15 @@ return [
             'search_path' => 'app',
             'timezone' => 'UTC', // Laravel sends times without a zone.
             'sslmode' => env('DB_SSLMODE', 'prefer'),
+            // No transaction lasts longer than 10 seconds, so whoever waits that long for a lock gets it: above all a patient who
+            // revokes a consent while the doctor has the record open. This holds for requests, jobs and commands. Migrations
+            // connect as the owner, without limits. ErrorResponse makes a 503 of these.
+            'server_options' => [
+                'lock_timeout' => '10s',
+                'statement_timeout' => '10s',
+                'idle_in_transaction_session_timeout' => '5s',
+                'transaction_timeout' => '10s',
+            ],
         ],
 
         // Migrations only. AppServiceProvider makes it the default of the migration commands.

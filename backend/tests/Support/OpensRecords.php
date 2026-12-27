@@ -22,6 +22,22 @@ trait OpensRecords
         return $consent;
     }
 
+    /** Inside Actor::run, by whoever acts there. */
+    protected function allergy(string $patientId, string $substance): void
+    {
+        DB::select("select app.add_allergy(?, 'allergy', ?, null)", [$patientId, $substance]);
+    }
+
+    /** A new consent on the connection of the owner, while the application's own is at work. */
+    protected function ownerConsent(SignedIn $doctor, SignedIn $patient): void
+    {
+        $old = (array) $this->owner()->table('consents')->where('doctor_user_id', $doctor->id)->first();
+        $request = (array) $this->owner()->table('consent_requests')->where('id', $old['request_id'])->first();
+        $id = $this->owner()->table('consent_requests')->insertGetId(array_diff_key($request, ['id' => 0]));
+        $this->owner()->insert("insert into consents (request_id, patient_id, membership_id, doctor_user_id, organization_id, granted_at, expires_at)
+            select ?, patient_id, membership_id, doctor_user_id, organization_id, now(), now() + interval '24 hours' from consents where id = ?", [$id, $old['id']]);
+    }
+
     /** By the function that the patient's request calls, on a connection of its own. */
     protected function revokeNow(SignedIn $patient, string $consent): void
     {

@@ -197,6 +197,12 @@ return new class extends Migration
                     end if;
                 end $$;
 
+            -- Held together by those who have the record open, and alone by the revocation, which PostgreSQL lets in by turns: a
+            -- lock on the row would let new readers pass a revocation that waits.
+            create or replace function app.record_lock(p_patient_id uuid, p_doctor_user_id uuid, p_organization_id uuid) returns bigint
+                language sql immutable
+                as $$ select hashtextextended('record:' || p_patient_id || p_doctor_user_id || p_organization_id, 0) $$;
+
             -- Ends every active consent of the same doctor in the same institution, whichever of them is named, so that no
             -- renewal keeps the record open. Returns how many, or null if the current user has no such consent.
             create or replace function app.revoke_consent(p_id uuid) returns integer
@@ -211,12 +217,11 @@ return new class extends Migration
                     if not found then
                         return null;
                     end if;
+                    -- After whoever has the record open now (app.open_record), and before whoever comes later. The time is that after
+                    -- the wait.
+                    perform pg_advisory_xact_lock(app.record_lock(named.patient_id, named.doctor_user_id, named.organization_id));
                     -- After an approval that is being saved, which would otherwise not be seen here.
                     perform from app.patients where id = named.patient_id for no key update;
-                    -- First the wait for a doctor who has the record open (app.open_record), then the time.
-                    perform from app.consents
-                    where patient_id = named.patient_id and doctor_user_id = named.doctor_user_id and organization_id = named.organization_id and revoked_at is null
-                    for no key update;
                     update app.consents set revoked_at = clock_timestamp()
                     where patient_id = named.patient_id and doctor_user_id = named.doctor_user_id and organization_id = named.organization_id
                         and revoked_at is null and clock_timestamp() < expires_at;
@@ -254,7 +259,7 @@ return new class extends Migration
     {
         DB::unprepared(<<<'SQL'
             drop trigger stamp_consent on app.audit_logs;
-            drop function app.stamp_consent_audit(), app.revoke_consent(uuid), app.answer_consent_request(uuid, text), app.my_consents(),
+            drop function app.stamp_consent_audit(), app.revoke_consent(uuid), app.record_lock(uuid, uuid, uuid), app.answer_consent_request(uuid, text), app.my_consents(),
                 app.my_consent_requests(), app.consent_request_status(uuid), app.request_consent(text, text), app.has_active_consent(uuid), app.doctor_is_at_work(uuid);
             drop policy patients_functions_select on app.patients;
             drop policy patients_functions_lock on app.patients;

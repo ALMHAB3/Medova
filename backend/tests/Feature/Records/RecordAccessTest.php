@@ -2,15 +2,22 @@
 
 namespace Tests\Feature\Records;
 
+use App\Modules\Records\Allergy;
 use App\Modules\Records\RecordAccess;
 use App\Modules\Shared\Actor;
 use App\Modules\Shared\ApiError;
+use Closure;
+use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Redis;
 use Illuminate\Support\Facades\Route;
+use Illuminate\Support\LazyCollection;
 use Illuminate\Support\Str;
 use Illuminate\Testing\TestResponse;
+use Illuminate\Validation\ValidationException;
 use LogicException;
+use PHPUnit\Framework\Attributes\DataProvider;
+use RuntimeException;
 use Tests\Support\Actors;
 use Tests\Support\CommitsData;
 use Tests\Support\OpensRecords;
@@ -108,8 +115,7 @@ class RecordAccessTest extends TestCase
     /** An empty list would say that nothing is recorded, so an access that ends on the way must be refused as a whole. */
     public function test_a_consent_that_ends_during_the_work_refuses_all_of_it(): void
     {
-        $table = fn () => DB::table('allergies');
-        $works = ['read' => fn (string $id) => $table()->count(), 'write' => fn (string $id) => $table()->insert(['patient_id' => $id, 'kind' => 'allergy', 'substance' => 'أسبرين'])];
+        $works = ['read' => fn (string $id) => count(Allergy::overview($id)), 'write' => fn (string $id) => $this->allergy($id, 'أسبرين')];
         $ends = [
             'consent_expired' => fn () => usleep(600_000),
             'not_staff_here' => fn (SignedIn $doctor) => $this->owner()->table('staff_memberships')->where('user_id', $doctor->id)->update(['ended_at' => now()]),
@@ -215,6 +221,254 @@ class RecordAccessTest extends TestCase
         $this->assertSame(1, $this->owner()->table('allergies')->count());
     }
 
+    /** Whatever happens after the record was opened, the content may have gone out: once and exactly once in the audit. */
+    #[DataProvider('endings')]
+    public function test_a_look_is_written_down_however_the_request_ends(int $status, string $action, Closure $handler): void
+    {
+        [$doctor, $patient] = $this->patientWithPenicillin();
+        $id = $this->patientId($patient);
+        $this->probe(fn () => $handler($id));
+
+        $this->as($doctor)->getJson('/api/v1/_probe')->assertStatus($status);
+
+        $this->assertSame([['allowed', $action, $doctor->id, $id]], $this->audit('%allerg%'));
+        $this->assertSame([['allowed', null, $doctor->id, $doctor->organization, $id]], $this->looks());
+    }
+
+    /** @return array<string, array{int, string, Closure}> */
+    public static function endings(): array
+    {
+        $read = fn (string $id) => Allergy::overview($id)['allergies'][0]['substance'];
+        $open = fn (string $id, Closure $work, string $action = RecordAccess::ALLERGIES_READ) => RecordAccess::open($id, $action, $work);
+
+        return [
+            'success' => [200, 'allergies_read', fn (string $id) => [$open($id, fn () => $read($id))]],
+            'validation error in the work' => [422, 'allergies_read', fn (string $id) => $open($id, fn () => throw ValidationException::withMessages(['x' => $read($id)]))],
+            'expected error in the work' => [422, 'allergies_read', fn (string $id) => $open($id, fn () => throw new ApiError('probe', $read($id), 422), RecordAccess::ALLERGY_ADDED)],
+            'fault in the work' => [500, 'allergies_read', fn (string $id) => $open($id, fn () => throw new RuntimeException($read($id)), RecordAccess::ALLERGY_ADDED)],
+            'fault in the database in the work' => [500, 'allergies_read', fn (string $id) => $open($id, fn () => [$read($id), DB::select('select 1/0')])],
+            'expected error afterwards' => [422, 'allergies_read', fn (string $id) => throw new ApiError('probe', $open($id, fn () => $read($id)), 422)],
+            'fault afterwards, of a change' => [500, 'allergies_read', fn (string $id) => throw new RuntimeException($open($id, fn () => $read($id), RecordAccess::ALLERGY_ADDED))],
+            'refusing answer afterwards' => [409, 'allergies_read', fn (string $id) => response()->json([$open($id, fn () => $read($id))], 409)],
+            'failing answer afterwards' => [503, 'allergies_read', fn (string $id) => response()->json([$open($id, fn () => $read($id))], 503)],
+            'error of the work that the caller answers' => [200, 'allergies_read', function (string $id) use ($open, $read) {
+                try {
+                    return $open($id, fn () => throw new RuntimeException($read($id)), RecordAccess::ALLERGY_ADDED);
+                } catch (RuntimeException $e) {
+                    return [$e->getMessage()];
+                }
+            }],
+            'savepoint of the caller undone' => [200, 'allergies_read', function (string $id) use ($open, $read) {
+                try {
+                    DB::transaction(fn () => throw new RuntimeException($open($id, fn () => $read($id), RecordAccess::ALLERGY_ADDED)));
+                } catch (RuntimeException $e) {
+                    return [$e->getMessage()];
+                }
+            }],
+        ];
+    }
+
+    public function test_content_does_not_go_out_if_the_look_cannot_be_written_after_the_rollback(): void
+    {
+        [$doctor, $patient] = $this->patientWithPenicillin();
+        $id = $this->patientId($patient);
+        $this->probe(fn () => RecordAccess::open($id, RecordAccess::ALLERGY_ADDED, fn () => throw new ApiError('probe', Allergy::overview($id)['allergies'][0]['substance'], 422)));
+        $this->owner()->statement("alter table audit_logs add constraint test_refusal check (action <> 'allergies_read') not valid");
+
+        try {
+            $this->as($doctor)->getJson('/api/v1/_probe')->assertStatus(500)->assertJsonPath('error.code', 'server_error')->assertDontSee('بنسلين');
+        } finally {
+            $this->owner()->statement('alter table audit_logs drop constraint test_refusal');
+        }
+    }
+
+    /** Then nobody can ask whether the record is still open, and that is no reason to say that it is closed. */
+    public function test_a_lost_connection_in_the_work_is_a_fault_and_the_look_is_kept(): void
+    {
+        [$doctor, $patient] = $this->patientWithPenicillin();
+        $id = $this->patientId($patient);
+        $this->probe(fn () => RecordAccess::open($id, RecordAccess::ALLERGY_ADDED, function () use ($id) {
+            Allergy::overview($id);
+            DB::statement("set local idle_in_transaction_session_timeout = '50ms'");
+            usleep(200_000);
+            DB::select('select 1');
+        }));
+        $this->as($doctor)->getJson('/api/v1/_probe')->assertStatus(503)->assertJsonPath('error.code', 'unavailable');
+
+        $this->assertSame([['allowed', 'allergies_read', $doctor->id, $id]], $this->audit('%allerg%'));
+    }
+
+    /** Although the caller goes on and saves. */
+    public function test_a_change_refused_at_the_end_is_not_saved_by_a_caller_who_goes_on(): void
+    {
+        [$doctor, $patient, $consent] = $this->patientWithPenicillin();
+        $id = $this->patientId($patient);
+        $this->age('consents', $consent, '23:59:59.6');
+
+        Actor::run($doctor->id, $doctor->organization, function () use ($id) {
+            try {
+                RecordAccess::open($id, RecordAccess::ALLERGY_ADDED, function () use ($id) {
+                    $this->allergy($id, 'أسبرين');
+                    usleep(600_000);
+                });
+                $this->fail('The record was open.');
+            } catch (ApiError $e) {
+                $this->assertSame('record_closed', $e->errorCode);
+            }
+        });
+
+        $this->assertSame(1, $this->owner()->table('allergies')->count());
+        $this->assertSame([['denied', 'consent_expired']], array_map(fn (array $look) => array_slice($look, 0, 2), $this->looks()));
+    }
+
+    public function test_an_error_of_the_work_does_not_carry_out_what_a_closed_record_held(): void
+    {
+        foreach ([fn (string $m) => new ApiError('probe', $m, 422), fn (string $m) => new RuntimeException($m), fn (string $m) => ValidationException::withMessages(['x' => $m])] as $error) {
+            [$doctor, $patient, $consent] = $this->patientWithPenicillin();
+            $id = $this->patientId($patient);
+            $this->age('consents', $consent, '23:59:59.6');
+            $this->probe(fn () => RecordAccess::open($id, RecordAccess::ALLERGIES_READ, function () use ($id, $error) {
+                $substance = Allergy::overview($id)['allergies'][0]['substance'];
+                usleep(600_000);
+
+                throw $error($substance);
+            }));
+
+            $this->as($doctor)->getJson('/api/v1/_probe')->assertStatus(404)->assertJsonPath('error.code', 'record_closed')->assertDontSee('بنسلين');
+            $this->assertSame(['denied'], array_column(array_filter($this->looks(), fn (array $look) => $look[2] === $doctor->id), 0));
+        }
+    }
+
+    /** Neither the empty list, which would read as "nothing is recorded", nor the entries of someone who is not in the audit. */
+    public function test_a_record_that_was_not_opened_is_a_loud_error_for_staff(): void
+    {
+        [$doctor, $patient] = $this->patientWithPenicillin();
+        $second = Actors::patient();
+        $this->consent($doctor, $second);
+        [$id, $consented, $stranger] = [$this->patientId($patient), $this->patientId($second), $this->patientId(Actors::patient())];
+        $loud = function (Closure $work) use ($doctor) {
+            try {
+                Actor::run($doctor->id, $doctor->organization, $work);
+                $this->fail('No error.');
+            } catch (QueryException $e) {
+                $this->assertSame('MR001', $e->getCode());
+            }
+        };
+
+        foreach ([$id, $consented, $stranger, (string) Str::uuid7()] as $target) {
+            $loud(fn () => Allergy::overview($target));
+            $loud(fn () => Allergy::stateNoneKnown($target));
+            // Whether another one is open makes no difference.
+            if ($target !== $id) {
+                $loud(fn () => RecordAccess::open($id, RecordAccess::ALLERGIES_READ, fn () => Allergy::overview($target)));
+            }
+        }
+        // It is closed again afterwards, also after an error.
+        $loud(function () use ($id) {
+            RecordAccess::open($id, RecordAccess::ALLERGIES_READ, fn () => Allergy::overview($id));
+            Allergy::overview($id);
+        });
+        $loud(function () use ($id) {
+            try {
+                RecordAccess::open($id, RecordAccess::ALLERGIES_READ, fn () => throw new RuntimeException);
+            } catch (RuntimeException) {
+                Allergy::overview($id);
+            }
+        });
+        // One inside another, and then the outer one again.
+        Actor::run($doctor->id, $doctor->organization, fn () => RecordAccess::open($id, RecordAccess::ALLERGIES_READ, function () use ($id, $consented) {
+            RecordAccess::open($consented, RecordAccess::ALLERGIES_READ, fn () => $this->assertSame('not_recorded', Allergy::overview($consented)['status']));
+            $this->assertSame('listed', Allergy::overview($id)['status']);
+        }));
+    }
+
+    /** It would be read when the record is closed again, or when nobody acts any more. */
+    public function test_work_that_returns_something_lazy_is_a_fault(): void
+    {
+        [$doctor, $patient] = $this->patientWithPenicillin();
+        $id = $this->patientId($patient);
+        $lazy = [
+            LazyCollection::make([1]), (fn () => yield 1)(), fn () => 1, Allergy::query(), DB::table('organizations'), response()->stream(fn () => print 1),
+            ['a' => ['b' => collect([LazyCollection::make([1])])]],
+        ];
+
+        foreach ($lazy as $result) {
+            $this->assertThrows(fn () => Actor::run($doctor->id, $doctor->organization, fn () => RecordAccess::open($id, RecordAccess::ALLERGIES_READ, fn () => $result)), LogicException::class);
+        }
+        foreach ([null, 1, 'x', ['a' => 1], collect([1]), response()->json([1])] as $result) {
+            $this->assertSame($result, Actor::run($doctor->id, $doctor->organization, fn () => RecordAccess::open($id, RecordAccess::ALLERGIES_READ, fn () => $result)));
+        }
+    }
+
+    /** A doctor who reads without pause must not keep the revocation waiting: it goes before whatever comes after it. */
+    public function test_a_waiting_revocation_goes_before_later_openings(): void
+    {
+        [$doctor, $patient, $consent] = $this->patientWithPenicillin();
+        $id = $this->patientId($patient);
+
+        [, , $status] = $this->parallel([
+            fn () => Actor::run($doctor->id, $doctor->organization, fn () => RecordAccess::open($id, RecordAccess::ALLERGIES_READ, fn () => usleep(800_000))),
+            function () use ($patient, $consent) {
+                usleep(250_000);
+                $this->revokeNow($patient, $consent);
+            },
+            function () use ($doctor, $id) {
+                usleep(500_000);
+
+                return $this->read($doctor, $id)->status();
+            },
+        ]);
+
+        $this->assertSame(404, $status);
+    }
+
+    /** What the work could not see before it stays unseen. */
+    public function test_a_new_consent_during_the_work_does_not_make_up_for_the_old_one(): void
+    {
+        [$doctor, $patient, $consent] = $this->patientWithPenicillin();
+        $id = $this->patientId($patient);
+        $this->age('consents', $consent, '23:59:59.5');
+        $work = function () use ($doctor, $patient) {
+            usleep(700_000);
+            $this->ownerConsent($doctor, $patient);
+        };
+
+        $this->assertThrows(fn () => Actor::run($doctor->id, $doctor->organization, fn () => RecordAccess::open($id, RecordAccess::ALLERGIES_READ, $work)), ApiError::class);
+        $this->read($doctor, $id)->assertOk();
+    }
+
+    public function test_the_reason_is_that_of_the_latest_consent(): void
+    {
+        [$doctor, $patient] = [Actors::doctor(), Actors::patient()];
+        $this->revokeNow($patient, $first = $this->consent($doctor, $patient));
+        $this->age('consents', $second = $this->consent($doctor, $patient), '24 hours');
+        $this->owner()->update("update consents set granted_at = granted_at - interval '2 days', expires_at = expires_at - interval '2 days' where id = ?", [$first]);
+
+        $this->read($doctor, $this->patientId($patient))->assertStatus(404);
+        $this->owner()->update("update consents set granted_at = granted_at - interval '9 days', expires_at = expires_at - interval '9 days' where id = ?", [$second]);
+        $this->read($doctor, $this->patientId($patient))->assertStatus(404);
+
+        $this->assertSame(['consent_expired', 'consent_revoked'], array_column($this->looks(), 1));
+    }
+
+    /** The lock is only worth something if what is read after it is newer. */
+    public function test_other_isolation_levels_are_refused(): void
+    {
+        [$doctor, $patient] = $this->patientWithPenicillin();
+        $id = $this->patientId($patient);
+
+        foreach (['repeatable read', 'serializable'] as $level) {
+            DB::statement("set session characteristics as transaction isolation level $level");
+            try {
+                foreach ([[$doctor, fn () => RecordAccess::open($id, RecordAccess::ALLERGIES_READ, fn () => 1)], [$patient, fn () => $this->allergy($id, 'سلفا')]] as [$who, $work]) {
+                    $this->assertSame('0A000', $this->attempt($who, $work));
+                }
+            } finally {
+                DB::purge('pgsql');
+            }
+        }
+    }
+
     /** "Recorded already" tells what is in the record, although the change is undone. */
     public function test_a_refused_change_still_counts_as_a_look(): void
     {
@@ -254,31 +508,77 @@ class RecordAccessTest extends TestCase
         $this->assertCount(1, $this->looks());
     }
 
-    /** Finds the route of a later module that forgot the gate: whoever has no consent is refused there, and it is written down. */
-    public function test_every_route_of_a_patients_record_goes_through_the_gate(): void
+    /**
+     * Finds the route of a later module that forgot the gate. Each one in an institution is either on this list, because it
+     * touches no record, or is about a patient whom its address names: then whoever has no consent is refused there, and it is
+     * written down.
+     */
+    public function test_every_route_of_an_institution_touches_no_record_or_goes_through_the_gate(): void
     {
+        $withoutRecord = [
+            'GET', 'GET contracts', 'POST branches', 'PATCH branches/{branch}', 'GET staff', 'POST staff', 'PATCH staff/{membership}',
+            'DELETE staff/{membership}', 'POST staff/{membership}/invitation', 'POST consent-requests', 'GET consent-requests/{consentRequest}',
+        ];
         $patient = $this->patientId(Actors::patient());
         $organization = Actors::organization();
-        $found = 0;
+        $through = $faults = $listed = [];
 
         foreach (Route::getRoutes() as $route) {
-            if (! str_contains($route->uri(), 'patients/{')) {
+            $name = trim($route->methods()[0].' '.preg_replace('#^api/v1/organization/?#', '', $route->uri()));
+            if (! str_starts_with($route->uri(), 'api/v1/organization')) {
+                str_contains($route->uri(), 'patients/') && $faults[] = $route->uri(); // Nobody else opens the record of another.
+
                 continue;
             }
-            $found++;
-            $this->assertStringContainsString('patients/{patient}', $route->uri());
-            $check = collect(Route::gatherRouteMiddleware($route))->first(fn ($class) => is_string($class) && str_contains($class, 'RequireOrganizationRole:'));
-            $this->assertNotNull($check, $route->uri());
+            if (in_array($name, $withoutRecord, true)) {
+                $listed[] = $name;
 
+                continue;
+            }
+            if (! str_contains($route->uri(), '/patients/{patient}/')) {
+                $faults[] = $name;
+
+                continue;
+            }
+            $check = collect(Route::gatherRouteMiddleware($route))->first(fn ($class) => is_string($class) && str_contains($class, 'RequireOrganizationRole:'));
             foreach (explode(',', explode(':', $check)[1]) as $role) {
                 $before = count($this->looks());
                 $path = preg_replace('/\{\w+\??\}/', (string) Str::uuid7(), str_replace('{patient}', $patient, $route->uri()));
                 $this->as(Actors::{$role}($organization))->json($route->methods()[0], "/$path")->assertStatus(404)->assertJsonPath('error.code', 'record_closed');
-                $this->assertSame($before + 1, count($this->looks()), $route->uri());
+                $this->assertSame($before + 1, count($this->looks()), $name);
                 $this->assertSame(['denied', $patient], [$this->looks()[$before][0], $this->looks()[$before][4]]);
             }
+            $through[] = $name;
         }
-        $this->assertSame(4, $found);
+
+        $this->assertSame([], $faults);
+        $this->assertSame([], array_diff($withoutRecord, $listed));
+        $this->assertSame(['GET patients/{patient}/allergies', 'POST patients/{patient}/allergies', 'POST patients/{patient}/allergies/none-known', 'DELETE patients/{patient}/allergies/{allergy}'], $through);
+    }
+
+    public function test_a_record_has_only_the_parts_that_are_known(): void
+    {
+        [$doctor, $patient] = $this->patientWithPenicillin();
+        $id = $this->patientId($patient);
+
+        foreach (array_unique(RecordAccess::ACTIONS) as $part) {
+            $this->assertTrue($this->attempt($doctor, fn () => DB::scalar('select app.may_open_record(?, ?)', [$id, $part])));
+            $this->assertArrayHasKey("{$part}_read", RecordAccess::ACTIONS);
+        }
+        foreach (['basics', 'Allergies', '', null] as $part) {
+            foreach (['may_open_record', 'open_record'] as $function) {
+                $this->assertSame('22023', $this->attempt($doctor, fn () => DB::scalar("select app.$function(?, ?)", [$id, $part])));
+            }
+            // For the patient too, whose own rows need no opening.
+            $this->assertSame('22023', $this->owner()->transaction(function ($owner) use ($patient, $id, $part) {
+                $owner->select("select set_config('app.user_id', ?, true)", [$patient->id]);
+                try {
+                    return $owner->transaction(fn () => $owner->select('select app.require_record(?, ?)', [$id, $part]));
+                } catch (QueryException $e) {
+                    return $e->getCode();
+                }
+            }));
+        }
     }
 
     public function test_an_action_must_be_on_the_list_and_has_a_name_for_the_patient(): void
@@ -290,6 +590,12 @@ class RecordAccessTest extends TestCase
         foreach (array_keys(RecordAccess::ACTIONS) as $action) {
             $this->assertMatchesRegularExpression('/\p{Arabic}/u', __("access.$action"), $action);
         }
+    }
+
+    /** A route of a later module, which does what it likes. */
+    private function probe(Closure $handler): void
+    {
+        Route::group(['accounts' => ['staff']], fn () => Route::middleware(['api', 'organization-role:doctor'])->get('/api/v1/_probe', $handler));
     }
 
     private function read(SignedIn $doctor, string $patientId): TestResponse
@@ -307,7 +613,7 @@ class RecordAccessTest extends TestCase
     {
         [$doctor, $patient] = [Actors::doctor(), Actors::patient()];
         $id = $this->patientId($patient);
-        Actor::run($patient->id, null, fn () => DB::table('allergies')->insert(['patient_id' => $id, 'kind' => 'allergy', 'substance' => 'بنسلين']));
+        Actor::run($patient->id, null, fn () => $this->allergy($id, 'بنسلين'));
 
         return [$doctor, $patient, $consent ? $this->consent($doctor, $patient) : null];
     }

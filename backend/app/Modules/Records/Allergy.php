@@ -7,18 +7,21 @@ use App\Modules\Shared\ApiError;
 use App\Modules\Shared\PlainText;
 use Carbon\CarbonImmutable;
 use Closure;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Collection;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\QueryException;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\DB;
 
 /**
  * One allergy, or the statement that none is known, by the patient or by a doctor inside RecordAccess::open. The database
- * decides who sees and writes what, and fills in who wrote it and when. An entry never changes; its author withdraws it.
+ * decides who sees and writes what, and fills in who wrote it and when. An entry never changes; its author
+ * withdraws it, and an allergy ends the statement that none is known.
  */
 class Allergy extends Model
 {
-    private const WITHDRAWN_SHOWN = 50;
+    private const WITHDRAWN_SHOWN = 200; // The latest. The total says if there are more.
 
     public $incrementing = false;
 
@@ -29,25 +32,23 @@ class Allergy extends Model
     protected $guarded = [];
 
     /**
-     * "not_recorded" means that nobody has said anything, never that there is no allergy.
+     * "not_recorded" means that nobody has said anything, never that there is no allergy. A doctor also sees the allergies that
+     * were withdrawn, because "none known" after one of them is a reason to ask. The patient sees all that was withdrawn.
      *
-     * @return array{status: string, allergies: list<array<string, mixed>>, none_known: list<array<string, mixed>>}
+     * @return array{status: string, allergies: list<array<string, mixed>>, none_known: list<array<string, mixed>>, withdrawn: list<array<string, mixed>>, withdrawn_total: int}
      */
-    public static function overview(string $patientId): array
+    public static function overview(string $patientId, bool $forPatient = false): array
     {
-        $entries = self::query()->where('patient_id', $patientId)->whereNull('withdrawn_at')->orderByDesc('id')->get()->groupBy('kind');
+        $entries = self::of($patientId)->whereNull('withdrawn_at')->orderByDesc('id')->get()->groupBy('kind');
+        $withdrawn = self::of($patientId)->whereNotNull('withdrawn_at')->when(! $forPatient, fn (Builder $query) => $query->where('kind', 'allergy'));
 
         return [
             'status' => $entries->has('allergy') ? 'listed' : ($entries->has('none_known') ? 'none_known' : 'not_recorded'),
             'allergies' => self::shown($entries->get('allergy')),
             'none_known' => self::shown($entries->get('none_known')),
+            'withdrawn_total' => $withdrawn->count(),
+            'withdrawn' => self::shown($withdrawn->orderByDesc('withdrawn_at')->orderByDesc('id')->limit(self::WITHDRAWN_SHOWN)->get()),
         ];
-    }
-
-    /** @return list<array<string, mixed>> for the patient, the latest first */
-    public static function withdrawn(string $patientId): array
-    {
-        return self::shown(self::query()->where('patient_id', $patientId)->whereNotNull('withdrawn_at')->orderByDesc('withdrawn_at')->orderByDesc('id')->limit(self::WITHDRAWN_SHOWN)->get());
     }
 
     /**
@@ -70,33 +71,38 @@ class Allergy extends Model
                 : throw new ApiError('already_withdrawn', 'سُحب هذا التسجيل من قبل. حدّث القائمة ثم حاول مرة أخرى.', 422);
         }
 
-        return self::insert(['patient_id' => $patientId, 'kind' => 'allergy', 'substance' => $data['substance'], 'reaction' => ($data['reaction'] ?? '') ?: null]);
+        return self::insert($patientId, 'allergy', $data['substance'], ($data['reaction'] ?? '') ?: null);
     }
 
     public static function stateNoneKnown(string $patientId): string
     {
-        return self::insert(['patient_id' => $patientId, 'kind' => 'none_known']);
+        return self::insert($patientId, 'none_known');
     }
 
     /** False if it was withdrawn already. The first answer may have been lost on the way, so that is no error by itself. */
     public static function withdraw(string $patientId, string $id): bool
     {
-        $entry = self::query()->where('patient_id', $patientId)->findOrFail($id);
+        $entry = self::of($patientId)->findOrFail($id);
 
         if ($entry->recorded_by !== Actor::userId()) {
             throw new ApiError('not_your_entry', $entry->source === 'patient'
-                ? 'سجل المريض هذه الحساسية، ولا يسحبها غيره. أضف تسجيلًا جديدًا بما تعرفه.'
+                ? 'كتب المريض هذا التسجيل، ولا يسحبه غيره. أضف تسجيلًا جديدًا بما تعرفه.'
                 : 'كتب هذا التسجيل طبيب، ولا يسحبه غيره. إن كان فيه خطأ فيصححه من كتبه، أو يضيف طبيب آخر تسجيلًا جديدًا.', 422);
         }
 
-        return self::query()->whereKey($id)->whereNull('withdrawn_at')->update(['withdrawn_at' => CarbonImmutable::now()]) === 1;
+        return DB::scalar('select app.withdraw_allergy(?, ?)', [$patientId, $id]);
     }
 
-    /** @param  array<string, ?string>  $entry */
-    private static function insert(array $entry): string
+    /** The table itself is closed. An error, and never an empty list, if this record is not open (app.require_record). */
+    private static function of(string $patientId): Builder
+    {
+        return self::query()->fromRaw('app.allergies_of(?) as allergies', [$patientId]);
+    }
+
+    private static function insert(string $patientId, string $kind, ?string $substance = null, ?string $reaction = null): string
     {
         try {
-            return self::query()->toBase()->insertGetId($entry);
+            return DB::scalar('select app.add_allergy(?, ?, ?, ?)', [$patientId, $kind, $substance, $reaction]);
         } catch (QueryException $e) {
             throw match ($e->getCode()) {
                 '23505' => new ApiError('already_recorded', 'هذا مسجل من قبل.', 422),
@@ -115,7 +121,7 @@ class Allergy extends Model
         return ($entries ?? new Collection)->toBase()->map(fn (self $entry) => ['id' => $entry->id]
             + ($entry->kind === 'allergy' ? ['substance' => $entry->substance, 'reaction' => $entry->reaction] : [])
             + ['source' => $entry->source, 'author' => $entry->author_name, 'organization' => $entry->organization_name, 'recorded_at' => $time($entry->recorded_at)]
-            + ($entry->withdrawn_at === null ? [] : ['kind' => $entry->kind, 'withdrawn_at' => $time($entry->withdrawn_at)])
+            + ($entry->withdrawn_at === null ? [] : ['kind' => $entry->kind, 'withdrawn_at' => $time($entry->withdrawn_at), 'withdrawn_by' => $entry->withdrawn_source])
             + ['can_withdraw' => $entry->withdrawn_at === null && $entry->recorded_by === Actor::userId()])->values()->all();
     }
 }

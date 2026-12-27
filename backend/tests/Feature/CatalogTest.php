@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Modules\Records\RecordAccess;
 use PHPUnit\Framework\Attributes\DataProvider;
 use Tests\Support\CommitsData;
 use Tests\Support\InstitutionTables;
@@ -12,8 +13,13 @@ class CatalogTest extends TestCase
 {
     use CommitsData, InstitutionTables;
 
-    /** The condition by which a patient reaches the own rows, as PostgreSQL prints it. */
-    private const OWN = '.patient_id) AND (p.user_id = ( SELECT current_user_id() AS current_user_id))';
+    /** Tables that name a patient and hold nothing medical, and why the rule for medical tables is not theirs. */
+    private const NOT_MEDICAL = [
+        'patients', // Who someone is, not how they are. The patient sees the own row, and nobody else any.
+        'consent_requests', // Closed to the application (ConsentTest).
+        'consents',
+        'audit_logs', // Insert only.
+    ];
 
     public function test_every_table_forces_row_security_unless_it_is_listed_here(): void
     {
@@ -97,62 +103,125 @@ class CatalogTest extends TestCase
         ];
     }
 
-    /**
-     * Row security of what belongs to a patient lets in the patient and whoever may open the record, and no role by itself:
-     * no manager, reception, laboratory, pharmacist, administrator, support or finance.
-     */
-    public function test_every_table_of_patients_is_open_only_to_the_patient_and_through_the_record(): void
+    /** The application reaches a medical table only through functions that ask first whether that record is open. */
+    public function test_medical_tables_are_closed_but_for_functions_that_ask_whether_the_record_is_open(): void
     {
-        $this->assertSame([], $this->patientFaults());
+        $this->assertSame(['allergies'], $this->medicalTables());
+        $this->assertSame([], $this->medicalFaults());
+    }
 
-        $bad = [
-            "(select app.has_organization_role(app.current_organization_id(), '{doctor}'))",
-            "(select app.has_platform_role('administrator'))",
-            "app.may_open_record(patient_id, 'allergies') or (select app.has_platform_role('support'))",
-            'true',
-        ];
-        foreach ($bad as $rule) {
-            $this->owner()->beginTransaction();
-
-            try {
-                $this->owner()->unprepared("create policy bad_policy on app.allergies for select to medova_app using ($rule)");
-                $this->assertSame(['allergies.bad_policy'], $this->patientFaults());
-            } finally {
-                $this->owner()->rollBack();
-            }
-        }
+    /** @param  list<string>  $faults */
+    #[DataProvider('badMedicalChanges')]
+    public function test_a_change_that_opens_a_medical_table_is_found(string $sql, array $faults): void
+    {
         $this->owner()->beginTransaction();
 
         try {
-            $this->owner()->unprepared('create table app.bad (id uuid primary key, patient_id uuid references app.patients (id)); alter table app.bad enable row level security');
-            $this->assertSame(['bad: row security not forced'], $this->patientFaults());
+            $this->owner()->unprepared($sql);
+            $this->assertSame($faults, $this->medicalFaults());
         } finally {
             $this->owner()->rollBack();
         }
     }
 
-    /** @return list<string> */
-    private function patientFaults(): array
+    /** @return array<string, array{string, list<string>}> */
+    public static function badMedicalChanges(): array
     {
-        $others = ['audit_logs_insert']; // Insert only, for everyone who acts. Nobody reads the audit but its owner.
+        $right = "app.record_row(patient_id, 'allergies')";
+        $table = fn (string $name, string $columns, string $rule) => "create table app.$name (id uuid primary key default uuidv7(), $columns);
+            alter table app.$name enable row level security; alter table app.$name force row level security;
+            create policy {$name}_record on app.$name to current_user using ($rule) with check ($rule);";
+        $policy = fn (string $rule, string $to = 'current_user') => ["create policy bad_policy on app.allergies for select to $to using ($rule)", ['allergies.bad_policy: not the rule']];
+        $function = fn (string $head, string $body) => "create function app.bad(p_patient_id uuid) $head set search_path = pg_catalog, app, pg_temp as \$\$ $body \$\$; grant execute on function app.bad(uuid) to medova_app";
+        $all = 'returns setof app.allergies language plpgsql security definer';
+
+        return [
+            'the opposite' => $policy("$right = false"),
+            'an answer of either kind' => $policy("$right is not null"),
+            'otherwise a role' => $policy("case when $right then true else app.has_platform_role('support') end"),
+            'open when in doubt' => $policy("coalesce($right, true)"),
+            'or a role' => $policy("$right or app.has_organization_role(app.current_organization_id(), '{doctor}')"),
+            'everyone' => $policy('true'),
+            'the right rule for the application' => $policy($right, 'medova_app'),
+            'the right rule for the public' => $policy($right, 'public'),
+            'an unknown part' => $policy("app.record_row(patient_id, 'basics')"),
+            'another patient' => $policy("app.record_row(id, 'allergies')"),
+            'reading' => ['grant select on app.allergies to medova_app', ['allergies: medova_app may SELECT']],
+            'reading one column' => ['grant select (kind) on app.allergies to medova_app', ['allergies: medova_app may SELECT']],
+            'changing one column' => ['grant update (withdrawn_at) on app.allergies to medova_app', ['allergies: medova_app may UPDATE']],
+            'deleting, for the public' => ['grant delete on app.allergies to public', ['allergies: medova_app may DELETE']],
+            'not forced' => ['alter table app.allergies no force row level security', ['allergies: row security not forced']],
+            'child without the patient' => [$table('bad', 'allergy_id uuid not null references app.allergies (id)', 'true'), ['bad.bad_record: not the rule', 'bad: no patient_id that names a patient']],
+            'grandchild' => [$table('good', 'patient_id uuid not null references app.patients (id)', $right).$table('bad', 'good_id uuid references app.good (id)', 'true'), ['bad.bad_record: not the rule', 'bad: no patient_id that names a patient']],
+            'column with another name' => [$table('bad', 'patient uuid not null references app.patients (id)', 'app.record_row(patient, \'allergies\')'), ['bad.bad_record: not the rule', 'bad: no patient_id that names a patient']],
+            'patient who may be missing' => [$table('bad', 'patient_id uuid references app.patients (id)', "app.record_row(patient_id, 'allergies')"), ['bad: no patient_id that names a patient']],
+            'patient without a foreign key' => [$table('bad', 'patient_id uuid not null', "app.record_row(patient_id, 'allergies')"), ['bad: no patient_id that names a patient']],
+            'function that does not ask' => [$function($all, 'begin return query select * from app.allergies where patient_id = p_patient_id; end'), ['bad(): does not ask first']],
+            'function that asks too late' => [$function($all, "begin return query select * from app.allergies; perform app.require_record(p_patient_id, 'allergies'); end"), ['bad(): does not ask first']],
+            'function that asks in a comment' => [$function($all, "begin -- perform app.require_record(p_patient_id, 'allergies');\n return query select * from app.allergies; end"), ['bad(): does not ask first']],
+            'function with another kind of answer' => [$function('returns bigint language sql security definer', 'select count(*) from allergies'), ['bad(): does not ask first']],
+            'function that calls such a function' => [$function('returns bigint language sql security definer', 'select count(*) from app.allergies_of(p_patient_id)'), []], // That one asks.
+        ];
+    }
+
+    /** @return list<string> every table that leads to a patient by foreign keys or names one, but for those above */
+    private function medicalTables(): array
+    {
+        $names = array_column($this->owner()->select(<<<'SQL'
+            with recursive own as (
+                select 'app.patients'::regclass::oid as id
+                union select attrelid from pg_attribute join pg_class on pg_class.oid = attrelid
+                    where relnamespace = 'app'::regnamespace and relkind in ('r', 'p') and attname ~ 'patient' and atttypid = 'uuid'::regtype and not attisdropped
+                union select conrelid from pg_constraint join own on confrelid = own.id where contype = 'f'
+            ) select relname from own join pg_class on pg_class.oid = own.id order by 1
+            SQL), 'relname');
+
+        return array_values(array_diff($names, self::NOT_MEDICAL));
+    }
+
+    /** @return list<string> */
+    private function medicalFaults(): array
+    {
         $faults = [];
-        $tables = $this->owner()->select(<<<'SQL'
-            select relname, relrowsecurity and relforcerowsecurity as forced from pg_class join pg_attribute on attrelid = pg_class.oid
-            where relnamespace = 'app'::regnamespace and relkind in ('r', 'p') and attname = 'patient_id' and not attisdropped order by 1
-            SQL);
-        $this->assertContains('allergies', array_column($tables, 'relname'));
+        $tables = $this->medicalTables();
 
         foreach ($tables as $table) {
-            if (! $table->forced) {
-                $faults[] = "$table->relname: row security not forced";
-            }
-            foreach ($this->owner()->select("select * from pg_policies where schemaname = 'app' and tablename = ? and roles && '{medova_app,public}' order by policyname", [$table->relname]) as $policy) {
-                foreach (array_filter([$policy->qual, $policy->with_check]) as $rule) {
-                    $right = ! str_contains($rule, ' OR ') && (str_contains($rule, self::OWN) || preg_match('/(?<!NOT )may_open_record\(patient_id, /', $rule) === 1);
-                    if (! $right && ! in_array($policy->policyname, $others, true)) {
-                        $faults[] = "$table->relname.$policy->policyname";
-                    }
+            foreach ($this->owner()->select("select * from pg_policies where schemaname = 'app' and tablename = ? order by policyname", [$table]) as $policy) {
+                // The whole of it, and not only that it has the right words somewhere.
+                $isRule = fn (?string $rule) => $rule === null || (preg_match("/^record_row\(patient_id, '(\w+)'::text\)$/D", $rule, $part) === 1 && in_array($part[1], RecordAccess::ACTIONS, true));
+                if ($policy->roles !== '{medova_owner}' || ! $isRule($policy->qual) || ! $isRule($policy->with_check)) {
+                    $faults[] = "$table.$policy->policyname: not the rule";
                 }
+            }
+            if (! $this->owner()->scalar('select relrowsecurity and relforcerowsecurity from pg_class where oid = ?::regclass', ["app.$table"])) {
+                $faults[] = "$table: row security not forced";
+            }
+            if (! $this->owner()->scalar("select exists (select from pg_attribute join pg_constraint on conrelid = attrelid and conkey = array[attnum]
+                where attrelid = ?::regclass and attname = 'patient_id' and attnotnull and contype = 'f' and confrelid = 'app.patients'::regclass)", ["app.$table"])) {
+                $faults[] = "$table: no patient_id that names a patient";
+            }
+            foreach (['SELECT', 'INSERT', 'UPDATE', 'REFERENCES'] as $right) {
+                if ($this->owner()->scalar("select has_any_column_privilege('medova_app', ?, ?)", ["app.$table", $right])) {
+                    $faults[] = "$table: medova_app may $right";
+                }
+            }
+            foreach (['DELETE', 'TRUNCATE', 'TRIGGER'] as $right) {
+                if ($this->owner()->scalar("select has_table_privilege('medova_app', ?, ?)", ["app.$table", $right])) {
+                    $faults[] = "$table: medova_app may $right";
+                }
+            }
+        }
+
+        // Whatever the application may call and that names such a table, whatever it returns.
+        $names = '/\b('.implode('|', $tables).')\b/';
+        $first = '/\bbegin\s+perform app\.require_record\(p_patient_id, \'\w+\'\);/';
+        foreach ($this->owner()->select("select proname, prosrc, pg_get_functiondef(oid) as definition from pg_proc
+            where pronamespace = 'app'::regnamespace and prokind in ('f', 'p') and has_function_privilege('medova_app', oid, 'execute') order by 1") as $function) {
+            $body = preg_replace(["/'(?:[^']|'')*'/", '/--.*$/m'], ["''", ''], $function->definition);
+            $asks = preg_match($first, $function->prosrc) === 1 && preg_match('/\bbegin\b/', $function->prosrc, $begin, PREG_OFFSET_CAPTURE) === 1
+                && preg_match($first, $function->prosrc, $asked, PREG_OFFSET_CAPTURE) === 1 && $begin[0][1] === $asked[0][1];
+            if (preg_match($names, $body) === 1 && ! $asks) {
+                $faults[] = "$function->proname(): does not ask first";
             }
         }
 
@@ -195,11 +264,6 @@ class CatalogTest extends TestCase
             'institution_contracts_finance' => 'has_platform_role(',
             'commission_rates_finance' => 'has_platform_role(',
             'staff_memberships_finance' => 'has_platform_role(',
-            'allergies_patient' => self::OWN, // The patient, in whichever institution it was written.
-            'allergies_patient_insert' => self::OWN,
-            'allergies_patient_withdraw' => self::OWN,
-            'allergies_doctor' => 'may_open_record(', // The consent opens what every institution wrote.
-            'allergies_doctor_withdraw' => 'may_open_record(',
             'audit_logs_insert' => 'true', // Insert only, and the stamp trigger writes who and where.
         ];
         // Ids without a foreign key, because the entry must outlive whatever it describes.

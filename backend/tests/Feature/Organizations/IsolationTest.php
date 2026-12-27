@@ -4,6 +4,7 @@ namespace Tests\Feature\Organizations;
 
 use App\Modules\Organizations\Contract;
 use App\Modules\Organizations\RequireOrganizationRole;
+use App\Modules\Records\RecordAccess;
 use App\Modules\Shared\Actor;
 use App\Modules\Shared\FileNumber;
 use Illuminate\Database\QueryException;
@@ -198,14 +199,16 @@ class IsolationTest extends TestCase
                 $patient = Actors::patient()->id;
                 $patient = Actor::run($patient, null, fn () => DB::table('patients')->value('id'));
                 $this->owner()->insert('insert into consents (request_id, patient_id, membership_id, doctor_user_id, organization_id, granted_at, expires_at)
-                    select id, ?, membership_id, doctor_user_id, organization_id, now(), now() + interval \'24 hours\' from consent_requests where organization_id = ? limit 1', [$patient, $organization]);
+                    select id, ?, membership_id, doctor_user_id, organization_id, now(), now() + interval \'24 hours\' from consent_requests where organization_id = ? and id not in (select request_id from consents) limit 1', [$patient, $organization]);
 
                 return $own($organization);
             },
-            // Written by a doctor there for a patient who has given nobody else a consent.
+            // Written by a doctor there, to whom alone the patient gave a consent.
             'allergies' => function (string $organization) use ($own) {
-                [$doctor, $patient] = [Actors::doctor($organization), $this->patientId(Actors::patient())];
-                $this->ownerAs($doctor, fn ($db) => $db->table('allergies')->insert(['patient_id' => $patient, 'kind' => 'allergy', 'substance' => 'بنسلين']));
+                [$doctor, $patient] = [Actors::doctor($organization), Actors::patient()];
+                $this->consent($doctor, $patient);
+                $id = $this->patientId($patient);
+                Actor::run($doctor->id, $organization, fn () => RecordAccess::open($id, RecordAccess::ALLERGY_ADDED, fn () => $this->allergy($id, 'بنسلين')));
 
                 return $own($organization);
             },

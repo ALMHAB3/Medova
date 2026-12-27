@@ -62,11 +62,44 @@ class AccessLogTest extends TestCase
         $this->assertSame([['اسم في العيادة', 'عيادة المثال'], ['طبيب المثال', 'مستشفى المثال']], array_map(fn (array $entry) => [$entry['doctor_name'], $entry['organization']], $this->as($patient)->getJson(self::URL)->json('entries')));
     }
 
+    /** The name of the present membership, and not of one that ended before. */
+    public function test_a_doctor_who_was_added_again_appears_under_the_new_name(): void
+    {
+        [$doctor, $patient] = [Actors::doctor(), Actors::patient()];
+        $this->rename($doctor, 'اسم قديم');
+        $old = $this->owner()->table('staff_memberships')->where('user_id', $doctor->id);
+        $old->update(['ended_at' => now()]);
+        Actors::member($doctor->organization, 'doctor', $doctor->id);
+        $this->owner()->table('staff_memberships')->where('user_id', $doctor->id)->whereNull('ended_at')->update(['full_name' => 'اسم جديد']);
+        // An ended one that was made later does not count either.
+        $this->owner()->table('staff_memberships')->insert(['organization_id' => $doctor->organization, 'user_id' => $doctor->id, 'role' => 'reception', 'full_name' => 'اسم آخر']);
+        $this->owner()->table('staff_memberships')->where('role', 'reception')->update(['ended_at' => now()]);
+        $this->consent($doctor, $patient);
+
+        $this->as($doctor)->getJson($this->allergies($patient))->assertOk();
+
+        $this->as($patient)->getJson(self::URL)->assertJsonPath('entries.0.doctor_name', 'اسم جديد');
+    }
+
+    public function test_a_page_that_is_exactly_full_is_the_last(): void
+    {
+        config(['medova.page_size' => 2]);
+        [$doctor, $patient] = [Actors::doctor(), Actors::patient()];
+        $this->consent($doctor, $patient);
+        foreach (range(1, 2) as $i) {
+            $this->as($doctor)->getJson($this->allergies($patient))->assertOk();
+        }
+
+        $this->as($patient)->getJson(self::URL)->assertJsonCount(2, 'entries')->assertJsonPath('next', null);
+    }
+
     /** Refused tries are for Medova, who can tell a mistake from an attack. Consents have a list of their own. */
     public function test_only_what_others_have_seen_is_listed(): void
     {
         [$doctor, $patient] = [Actors::doctor(), Actors::patient()];
         $this->as($doctor)->getJson($this->allergies($patient))->assertStatus(404);
+        $this->as($doctor)->postJson('/api/v1/organization/consent-requests', ['file_number' => $this->fileNumber($patient)])->assertStatus(202);
+        $this->assertSame([[$doctor->id, $this->patientId($patient)]], $this->owner()->table('audit_logs')->where('action', 'consent_requested')->get()->map(fn ($e) => [$e->actor_user_id, $e->patient_id])->all());
         $consent = $this->consent($doctor, $patient);
         $this->as($patient)->postJson('/api/v1/me/allergies', ['substance' => 'بنسلين'])->assertStatus(201);
         $this->as($patient)->getJson('/api/v1/me/allergies')->assertOk();

@@ -17,6 +17,9 @@ final class Actor
     /** @var list<array{Closure, Closure}> */
     private array $afterwards = [];
 
+    /** @var array<string, Closure> by the setting that says whether it is saved */
+    private array $ensured = [];
+
     /** What the database was told, and must still know at the end. */
     private ?stdClass $settings = null;
 
@@ -56,6 +59,22 @@ final class Actor
     {
         self::ensureActive();
         self::$current->afterwards[] = [$work, $failed];
+    }
+
+    /**
+     * Makes sure that $work is saved however this ends. $done says that it has just been done. If that is undone, by the
+     * rollback of a part or of everything, it runs once more, for the same actor: at the end of this transaction, or in a new
+     * one after it. If it fails there, that error takes the place of the result or the error that would have gone out.
+     */
+    public static function ensure(Closure $work, bool $done): void
+    {
+        self::ensureActive();
+        $setting = 'app.ensured_'.count(self::$current->ensured);
+        self::$current->ensured[$setting] = $work;
+
+        if ($done) {
+            DB::select("select set_config(?, 'yes', true)", [$setting]); // Undone together with the work.
+        }
     }
 
     /**
@@ -107,6 +126,12 @@ final class Actor
 
                 $result = $work();
 
+                foreach ($this->ensured as $setting => $ensured) {
+                    if (DB::scalar('select current_setting(?, true)', [$setting]) !== 'yes') {
+                        $ensured();
+                    }
+                }
+
                 // This query also fails if an earlier error was swallowed: COMMIT alone would silently roll back.
                 if (DB::transactionLevel() !== 1 || $this->settings != DB::selectOne("select current_setting('app.user_id', true) as user_id, current_setting('app.organization_id', true) as organization_id, current_setting('app.run', true) as run")) {
                     throw new LogicException('The work ended in a different transaction or as a different actor.');
@@ -117,6 +142,14 @@ final class Actor
 
                 return $result;
             });
+        } catch (Throwable $e) {
+            self::$current = null;
+
+            foreach ($this->ensured as $ensured) {
+                self::run($this->userId, $this->organizationId, $ensured);
+            }
+
+            throw $e;
         } finally {
             self::$current = null;
 

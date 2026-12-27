@@ -22,27 +22,26 @@ final class Audit
         self::write(self::entry('allowed', $action, $patientId, null, $subjectType, $subjectId));
     }
 
-    /** For what was allowed and seen although the work is rolled back, such as a change that a record refused. */
-    public static function allowedAnyway(string $action, ?string $patientId = null, ?string $subjectType = null, ?string $subjectId = null): void
+    /**
+     * For what has been seen, which a rollback does not undo. $written says that an entry about it has just been saved. If that
+     * one is lost, this one takes its place. If it cannot be written either, nothing goes out (Actor::ensure).
+     */
+    public static function seen(string $action, bool $written, ?string $subjectType = null, ?string $subjectId = null): void
     {
-        self::afterwards(self::entry('allowed', $action, $patientId, null, $subjectType, $subjectId));
+        Actor::ensure(fn () => self::allowed($action, null, $subjectType, $subjectId), $written);
     }
 
     /** Written after the work has ended, so it stays when the denial rolls the work back. */
     public static function denied(string $action, ?string $patientId, string $reason, ?string $subjectType = null, ?string $subjectId = null): void
     {
-        self::afterwards(self::entry('denied', $action, $patientId, $reason, $subjectType, $subjectId));
-    }
+        $entry = self::entry('denied', $action, $patientId, $reason, $subjectType, $subjectId);
 
-    /** @param  array<string, ?string>  $entry */
-    private static function afterwards(array $entry): void
-    {
         Actor::afterwards(
             fn () => self::write($entry),
             // A value that is not a code may be why it failed, and may be private.
-            fn () => Log::error(ucfirst($entry['outcome']).' audit entry not saved', array_map(
+            fn () => Log::error('Denied audit entry not saved', array_map(
                 fn (string $value) => preg_match(self::CODE, $value) ? $value : 'invalid',
-                array_filter(['action' => $entry['action'], 'reason' => $entry['reason']]),
+                ['action' => $action, 'reason' => $reason],
             )),
         );
     }

@@ -7,17 +7,14 @@ use App\Modules\Shared\Audit;
 use App\Modules\Shared\RateLimit;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
-use Illuminate\Http\Response;
 
 /** The patient's own allergies, always open to them. Reading is not audited, because it is no news to anyone; a change is. */
 final class PatientAllergyController
 {
-    /** @return array<string, mixed> with what was withdrawn */
+    /** @return array<string, mixed> */
     public function index(): array
     {
-        $patient = $this->own();
-
-        return Allergy::overview($patient) + ['withdrawn' => Allergy::withdrawn($patient)];
+        return Allergy::overview($this->own(), forPatient: true);
     }
 
     public function store(Request $request): JsonResponse
@@ -38,7 +35,8 @@ final class PatientAllergyController
         return response()->json(['id' => $id], 201);
     }
 
-    public function withdraw(string $allergy): Response
+    /** @return array{message: string} that doctors with a consent still see it */
+    public function withdraw(string $allergy): array
     {
         $patient = $this->ownToChange();
 
@@ -46,7 +44,7 @@ final class PatientAllergyController
             $this->audit(RecordAccess::ALLERGY_WITHDRAWN, $patient);
         }
 
-        return response()->noContent();
+        return ['message' => __('access.withdrawn_by_patient')];
     }
 
     /** The database shows a patient only the own row. */

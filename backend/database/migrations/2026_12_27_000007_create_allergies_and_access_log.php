@@ -8,28 +8,65 @@ return new class extends Migration
     public function up(): void
     {
         DB::unprepared(<<<'SQL'
-            -- THE rule for who may open which part of a patient's record, for the current user in the current institution. Row
-            -- security of every medical table asks it, and so does RecordAccess. The consent of the patient opens every part.
-            -- What opens a part without it belongs here and nowhere else: the allergies for the doctor of a confirmed
-            -- appointment, and the basics in an emergency.
+            -- THE rule for who may open which part of a patient's record, for the current user in the current institution. The
+            -- consent of the patient opens every part. What opens a part without it belongs here and nowhere else: the allergies
+            -- for the doctor of a confirmed appointment, and the basics in an emergency. A new part is added to the list.
             create or replace function app.may_open_record(p_patient_id uuid, p_part text) returns boolean
-                language sql stable security definer set search_path = pg_catalog, app, pg_temp
-                as $$ select app.has_active_consent(p_patient_id) $$;
+                language plpgsql stable security definer set search_path = pg_catalog, app, pg_temp
+                as $$
+                begin
+                    if p_part is null or p_part not in ('allergies') then
+                        raise exception 'the record has no such part' using errcode = 'invalid_parameter_value';
+                    end if;
+                    return app.has_active_consent(p_patient_id);
+                end $$;
 
-            -- Until when the record is open, or null. Holds the consent, so that a revocation waits until this transaction has
-            -- ended: once the patient reads "revoked", nothing is still being read or written. Take no lock on the patient after
-            -- this one, because a revocation takes them the other way round.
+            -- Until when the record is open, or null. Notes for this transaction which part of whose record it is, which
+            -- app.require_record asks. A revocation waits until this transaction has ended: once the patient reads "revoked",
+            -- nothing is still being read or written. Take no lock on the patient after this one.
             create or replace function app.open_record(p_patient_id uuid, p_part text) returns timestamptz
                 language plpgsql security definer set search_path = pg_catalog, app, pg_temp
                 as $$
                 declare
                     until timestamptz;
                 begin
-                    select expires_at into until from app.consents
+                    if current_setting('transaction_isolation') <> 'read committed' then
+                        raise exception 'after waiting for a lock the latest must be read' using errcode = 'feature_not_supported';
+                    end if;
+                    perform pg_advisory_xact_lock_shared(app.record_lock(p_patient_id, app.current_user_id(), app.current_organization_id()));
+                    if not app.may_open_record(p_patient_id, p_part) then
+                        return null;
+                    end if;
+                    select max(expires_at) into until from app.consents
                     where patient_id = p_patient_id and doctor_user_id = app.current_user_id() and organization_id = app.current_organization_id()
-                        and revoked_at is null and clock_timestamp() < expires_at and app.doctor_is_at_work(membership_id)
-                    order by expires_at desc limit 1 for share;
-                    return case when app.may_open_record(p_patient_id, p_part) then until end;
+                        and revoked_at is null and app.doctor_is_at_work(membership_id);
+                    perform set_config('app.open_record', p_patient_id || ':' || p_part, true);
+                    return until;
+                end $$;
+
+            -- Whose rows of a medical table the functions below may touch: the own ones, and those of the record that is open.
+            -- The note alone is not enough, because the application could write it. Without an actor it is the owner, at a
+            -- migration, a backup or a drill.
+            create or replace function app.record_row(p_patient_id uuid, p_part text) returns boolean
+                language sql stable security definer set search_path = pg_catalog, app, pg_temp
+                as $$
+                    select app.current_user_id() is null
+                        or exists (select from app.patients where id = p_patient_id and user_id = app.current_user_id())
+                        or (current_setting('app.open_record', true) = p_patient_id || ':' || p_part and app.may_open_record(p_patient_id, p_part))
+                $$;
+
+            -- The first line of every function that the application calls to read or write a medical table. It has no right on the
+            -- tables themselves: row security would answer a query for a record that nobody opened with an empty list, which reads
+            -- as "nothing is recorded". It cannot raise an error instead, because it is not asked at all when there is no row, and
+            -- may be asked about rows of others before the filter.
+            create or replace function app.require_record(p_patient_id uuid, p_part text) returns void
+                language plpgsql stable security definer set search_path = pg_catalog, app, pg_temp
+                as $$
+                begin
+                    perform app.may_open_record(p_patient_id, p_part); -- Refuses an unknown part.
+                    if app.current_user_id() is null or app.record_row(p_patient_id, p_part) is not true then
+                        raise exception 'the record is not open' using errcode = 'MR001';
+                    end if;
                 end $$;
 
             -- Why it is closed, from the own consents only. An unknown patient and one of someone else are both 'no_consent'.
@@ -45,8 +82,9 @@ return new class extends Migration
                     ), 'no_consent') end
                 $$;
 
-            -- An allergy, or that none is known, which is not the same as no entry at all. Never deleted or rewritten, only
-            -- withdrawn by whoever wrote it. The names are copies from that moment.
+            -- An allergy, or that none is known, which is not the same as no entry at all. Never deleted or rewritten. Its author
+            -- withdraws it, and a statement that none is known also ends with the first allergy, whoever adds that. The names are
+            -- copies from that moment.
             create table app.allergies (
                 id uuid primary key default uuidv7(),
                 patient_id uuid not null references app.patients (id),
@@ -61,12 +99,13 @@ return new class extends Migration
                 recorded_at timestamptz not null,
                 withdrawn_at timestamptz,
                 withdrawn_by uuid references app.users (id),
+                withdrawn_source text check (withdrawn_source in ('patient', 'doctor')),
                 check (case kind when 'allergy' then substance is not null else num_nonnulls(substance, reaction) = 0 end),
                 check (num_nonnulls(organization_id, author_name, organization_name) = case source when 'doctor' then 3 else 0 end)
             );
-            -- A doctor may confirm what the patient said, so that it stays when the patient withdraws it.
+            -- For each author: what one confirmed must stay when another withdraws the own entry.
             create unique index allergies_active on app.allergies
-                (patient_id, source, kind, app.comparable_name(coalesce(substance, '')), app.comparable_name(coalesce(reaction, ''))) where withdrawn_at is null;
+                (patient_id, recorded_by, kind, app.comparable_name(coalesce(substance, '')), app.comparable_name(coalesce(reaction, ''))) where withdrawn_at is null;
             create index allergies_patient on app.allergies (patient_id, id);
 
             -- Who and when come from here, not from the application. Changes of one patient's allergies come one after another.
@@ -74,6 +113,9 @@ return new class extends Migration
                 language plpgsql security definer set search_path = pg_catalog, app, pg_temp
                 as $$
                 begin
+                    if current_setting('transaction_isolation') <> 'read committed' then
+                        raise exception 'after waiting for a lock the latest must be read' using errcode = 'feature_not_supported';
+                    end if;
                     perform pg_advisory_xact_lock(hashtextextended('allergies:' || new.patient_id, 0));
                     new.recorded_by := app.current_user_id();
                     new.recorded_at := clock_timestamp();
@@ -90,7 +132,7 @@ return new class extends Migration
                 end $$;
             create trigger stamp before insert on app.allergies for each row execute function app.stamp_allergy();
 
-            -- After the insert, so that only someone whom row security let write learns from the answer what else is there.
+            -- "None known" never stands beside an allergy.
             create or replace function app.settle_allergies() returns trigger
                 language plpgsql security definer set search_path = pg_catalog, app, pg_temp
                 as $$
@@ -112,11 +154,13 @@ return new class extends Migration
                 as $$
                 begin
                     if old.withdrawn_at is not null or new.withdrawn_at is null
-                        or to_jsonb(old) - '{withdrawn_at,withdrawn_by}'::text[] <> to_jsonb(new) - '{withdrawn_at,withdrawn_by}'::text[] then
+                        or to_jsonb(old) - '{withdrawn_at,withdrawn_by,withdrawn_source}'::text[] <> to_jsonb(new) - '{withdrawn_at,withdrawn_by,withdrawn_source}'::text[] then
                         raise exception 'an entry can only be withdrawn, and once' using errcode = 'insufficient_privilege';
                     end if;
                     new.withdrawn_at := clock_timestamp();
                     new.withdrawn_by := app.current_user_id();
+                    new.withdrawn_source := case when new.withdrawn_by is null then null
+                        when exists (select from app.patients where id = new.patient_id and user_id = new.withdrawn_by) then 'patient' else 'doctor' end;
                     return new;
                 end $$;
             create trigger keep before update on app.allergies for each row execute function app.keep_allergy();
@@ -131,28 +175,41 @@ return new class extends Migration
 
             alter table app.allergies enable row level security;
             alter table app.allergies force row level security;
-            create policy allergies_functions on app.allergies to current_user using (true) with check (true);
+            -- The only policy: the application has no right on the table, and its functions run as the owner. If one of them forgot
+            -- the patient in its query, this would still keep the others out.
+            create policy allergies_record on app.allergies to current_user using (app.record_row(patient_id, 'allergies')) with check (app.record_row(patient_id, 'allergies'));
 
-            create policy allergies_patient on app.allergies for select to medova_app
-                using (exists (select from app.patients p where p.id = patient_id and p.user_id = (select app.current_user_id())));
-            create policy allergies_patient_insert on app.allergies for insert to medova_app
-                with check (source = 'patient' and recorded_by = (select app.current_user_id())
-                    and exists (select from app.patients p where p.id = patient_id and p.user_id = (select app.current_user_id())));
-            create policy allergies_patient_withdraw on app.allergies for update to medova_app
-                using (source = 'patient' and recorded_by = (select app.current_user_id())
-                    and exists (select from app.patients p where p.id = patient_id and p.user_id = (select app.current_user_id())));
+            create or replace function app.allergies_of(p_patient_id uuid) returns setof app.allergies
+                language plpgsql stable security definer set search_path = pg_catalog, app, pg_temp
+                as $$
+                begin
+                    perform app.require_record(p_patient_id, 'allergies');
+                    return query select * from app.allergies where patient_id = p_patient_id;
+                end $$;
 
-            -- Entries from every institution: that is what the patient consented to.
-            create policy allergies_doctor on app.allergies for select to medova_app
-                using ((select app.has_organization_role(app.current_organization_id(), '{doctor}')) and app.may_open_record(patient_id, 'allergies'));
-            create policy allergies_doctor_insert on app.allergies for insert to medova_app
-                with check (source = 'doctor' and recorded_by = (select app.current_user_id()) and organization_id = (select app.current_organization_id())
-                    and (select app.has_organization_role(app.current_organization_id(), '{doctor}')) and app.may_open_record(patient_id, 'allergies'));
-            create policy allergies_doctor_withdraw on app.allergies for update to medova_app
-                using (source = 'doctor' and recorded_by = (select app.current_user_id())
-                    and (select app.has_organization_role(app.current_organization_id(), '{doctor}')) and app.may_open_record(patient_id, 'allergies'));
+            create or replace function app.add_allergy(p_patient_id uuid, p_kind text, p_substance text, p_reaction text) returns uuid
+                language plpgsql security definer set search_path = pg_catalog, app, pg_temp
+                as $$
+                declare
+                    added uuid;
+                begin
+                    perform app.require_record(p_patient_id, 'allergies');
+                    insert into app.allergies (patient_id, kind, substance, reaction) values (p_patient_id, p_kind, p_substance, p_reaction) returning id into added;
+                    return added;
+                end $$;
 
-            grant select, insert (patient_id, kind, substance, reaction), update (withdrawn_at) on app.allergies to medova_app;
+            -- Whether this call withdrew it: an own entry that was active. The lock comes before that on the row, as when an
+            -- allergy is added, or the two could wait for each other.
+            create or replace function app.withdraw_allergy(p_patient_id uuid, p_id uuid) returns boolean
+                language plpgsql security definer set search_path = pg_catalog, app, pg_temp
+                as $$
+                begin
+                    perform app.require_record(p_patient_id, 'allergies');
+                    perform pg_advisory_xact_lock(hashtextextended('allergies:' || p_patient_id, 0));
+                    update app.allergies set withdrawn_at = clock_timestamp()
+                    where id = p_id and patient_id = p_patient_id and recorded_by = app.current_user_id() and withdrawn_at is null;
+                    return found;
+                end $$;
 
             -- Who looked, under the names of that moment. Only entries about a patient's record have them.
             alter table app.audit_logs add column actor_name text, add column organization_name text;
@@ -204,9 +261,11 @@ return new class extends Migration
                     order by a.id desc limit p_size
                 $$;
 
-            revoke execute on function app.may_open_record(uuid, text), app.open_record(uuid, text), app.record_refusal(uuid), app.stamp_allergy(),
+            revoke execute on function app.may_open_record(uuid, text), app.open_record(uuid, text), app.record_row(uuid, text), app.require_record(uuid, text),
+                app.record_refusal(uuid), app.allergies_of(uuid), app.add_allergy(uuid, text, text, text), app.withdraw_allergy(uuid, uuid), app.stamp_allergy(),
                 app.settle_allergies(), app.stamp_record_audit(), app.my_access_log(uuid, integer) from public;
             grant execute on function app.may_open_record(uuid, text), app.open_record(uuid, text), app.record_refusal(uuid),
+                app.allergies_of(uuid), app.add_allergy(uuid, text, text, text), app.withdraw_allergy(uuid, uuid),
                 app.my_access_log(uuid, integer) to medova_app;
             SQL);
     }
@@ -227,7 +286,9 @@ return new class extends Migration
                     return new;
                 end $$;
             alter table app.audit_logs drop column actor_name, drop column organization_name;
+            drop function app.allergies_of(uuid), app.add_allergy(uuid, text, text, text), app.withdraw_allergy(uuid, uuid), app.require_record(uuid, text);
             drop table app.allergies;
+            drop function app.record_row(uuid, text);
             drop function app.my_access_log(uuid, integer), app.stamp_record_audit(), app.refuse_removal(), app.keep_allergy(), app.settle_allergies(),
                 app.stamp_allergy(), app.record_refusal(uuid), app.open_record(uuid, text), app.may_open_record(uuid, text);
             SQL);

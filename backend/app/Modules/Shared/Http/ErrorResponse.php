@@ -4,9 +4,11 @@ namespace App\Modules\Shared\Http;
 
 use App\Modules\Shared\ApiError;
 use Illuminate\Auth\AuthenticationException;
+use Illuminate\Contracts\Database\LostConnectionDetector;
 use Illuminate\Http\Exceptions\HttpResponseException;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Validation\ValidationException;
+use PDOException;
 use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
 use Throwable;
 
@@ -40,6 +42,7 @@ final class ErrorResponse
             $e instanceof ValidationException => 422,
             $e instanceof AuthenticationException => 401,
             $e instanceof HttpExceptionInterface => $e->getStatusCode(),
+            self::tookTooLong($e) => 503,
             default => 500,
         };
 
@@ -51,6 +54,18 @@ final class ErrorResponse
         }
 
         return self::json($status, $error, $e instanceof HttpExceptionInterface ? $e->getHeaders() : []);
+    }
+
+    /** A limit of config/database.php, a deadlock, or a connection that such a limit has closed. Nothing was saved. */
+    private static function tookTooLong(Throwable $e): bool
+    {
+        for (; $e; $e = $e->getPrevious()) {
+            if ($e instanceof PDOException && (in_array($e->getCode(), ['57014', '55P03', '40P01', '25P03', '25P04'], true) || app(LostConnectionDetector::class)->causedByLostConnection($e))) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static function json(int $status, array $error, array $headers = []): JsonResponse
