@@ -202,7 +202,7 @@ Feature tests: `test_no_user_exists_before_verification`; `test_verified_channel
 **Interfaces — Consumes:** `Login`, `Sessions`, `Delivery`, `RateLimit`, `AccountNotices`. **Produces:**
 - `platform_roles(user_id, role)`; `role in ('administrator','support','finance')`; SQL `app.has_platform_role(role text): boolean` for the current actor, false until the person has accepted; middleware `platform-role:<role>` (404 for everyone else, audited).
 - `Invitations::invite(string $phone, ?string $email): User`, inside `Actor::run`: the database part. It returns the active staff account of the phone unchanged, or the one pending row of that phone (whose email it replaces, if one is given), or a new one (`kind = staff`, no password; `User::isActive()` is false). `Invitations::send(User $user, ?string $by): bool`, outside any transaction and so after the commit: makes a new token, which replaces the earlier one, and sends it by SMS; false if the account is active. It is also the resend. A job holds only the user's id, never a token. At most 3 an hour to one phone; a failed delivery is not counted. `::trySend` is for a success that stands without the message: it returns false instead of an error.
-- `Invitations::endIfWithoutWork(string $userId): void`: whoever takes a role away calls it, and an open invitation of a person without any work left ends. SQL `app.end_invitation_without_work` decides what is work: platform roles now, memberships from Task 7.
+- `Invitations::endIfWithoutWork(string $userId): void`: whoever takes a role away calls it, and an open invitation of a person without any work left ends. SQL `app.end_invitation_without_work` decides what is work: platform roles, and memberships from Task 6.
 - `POST /auth/invitation/accept {token, password}` → 204, no session. The token has 100 bits in Crockford's base32 (`ReadableToken`), is kept as a keyed hash in `staff_invitations(user_id, token_hash, expires_at)`, lives 48 hours and works once. Accepting marks only the phone verified. Error `invalid_invitation` 422.
 - `POST /auth/two-factor/setup {password?}` → `{"otpauth_url"}`; `/confirm {code}` → `{"recovery_codes"}`, ten, shown once; `/verify {code}` takes a code of the app or a recovery code. `TwoFactor::reset(User $person, User $administrator): User`, inside `Actor::run`; the caller then sends the invitation.
 - Middleware `two-factor`, part of `signed-in`: a staff session without it reaches only `/auth/two-factor/{setup,confirm,verify}` and `/auth/logout`; otherwise 403 `two_factor_required`. A route is exempt only if it removes the middleware.
@@ -225,14 +225,27 @@ Feature tests: `test_no_user_exists_before_verification`; `test_verified_channel
 
 ### Task 6: Institutions, contracts and rates
 
-**Files:** Create `Organizations/{Organization,Contract,CommissionRate,CreateOrganization,ReplaceContract,OrganizationController}.php`, migration `create_organizations_and_contracts`. Test: `tests/Feature/Organizations/OrganizationTest.php`.
+**Files:** Create `Organizations/{Organization,Contract,CommissionRate,Manager,CreateOrganization,ReplaceContract,ContractRequest,OrganizationRequest,OrganizationController}.php`, `Accounts/SendInvitation.php`, `Shared/PlainText.php`, migration `create_organizations_and_contracts`, `tests/Support/AddsOrganizations.php`. Test: `tests/Feature/Organizations/{OrganizationTest,OrganizationsSchemaTest}.php`.
 
 **Interfaces — Consumes:** `Invitations`, `app.has_platform_role`. **Produces:**
-- `organizations(id, name, type, city, status)`; `type in ('hospital','clinic','dental_clinic','laboratory','pharmacy')`; `status in ('active','suspended')`.
+- `organizations(id, name, type, city, status, suspension_reason null)`; `type in ('hospital','clinic','dental_clinic','laboratory','pharmacy')`; `status in ('active','suspended')`.
 - `institution_contracts(id, organization_id, reference, signed_on, starts_on, ends_on null)`; `commission_rates(contract_id, service_type, rate_bps)`; `service_type in ('consultation','laboratory','pharmacy','follow_up')`.
-- `CreateOrganization::handle(array $organization, array $contract, array $ratesBps, string $managerPhone): Organization`.
-- `ReplaceContract::handle(Organization $o, array $contract, array $ratesBps, CarbonImmutable $from): Contract` — ends the previous contract the day before; contracts never overlap.
-- `POST /admin/organizations`, `GET /admin/organizations`, `POST /admin/organizations/{id}/contracts`, `POST /admin/organizations/{id}/suspend`.
+- `staff_memberships(id, organization_id, user_id, role, started_at, ended_at null)`, for the manager only until Task 7, which adds the branch. An institution has exactly one manager (`Manager::{of,appoint,replace}`), whom an administrator appoints.
+- `CreateOrganization::handle(array $organization, array $contract, array $ratesBps, string $managerPhone, bool $confirmDuplicate = false): Organization` and `ReplaceContract::handle(string $organizationId, array $contract, array $ratesBps): Organization`, inside `Actor::run`. The new contract's `starts_on` is the day of the change, and the previous contract ends the day before; contracts never overlap.
+- `Contract::rateFor(string $organizationId, string $service, CarbonInterface $at): ?int`: null when no rate was agreed for that day in Tripoli, and also for an actor who may not read the contract. The caller must refuse the service on null; there is nothing to fall back on. The first task that prices a booking must give its actor a way to read the rate.
+- `Contract::day(?CarbonInterface $at = null): string`: the calendar day in Tripoli. SQL `app.organization_has_contract(org uuid, day date): boolean`, for every actor; Task 7 and later decide what an institution without a present contract may not do.
+- SQL `app.has_work(user_id uuid): boolean`: a platform role or an active membership. `app.end_invitation_without_work` uses it. `Invitations::sendAfterCommit(User $user): void`, inside `Actor::run`, queues `SendInvitation`, which holds ids only and sends nothing to someone who has lost the work meanwhile.
+- `POST /admin/organizations {name, type, city, manager_phone, contract: {reference, signed_on, starts_on, ends_on?}, rates: {<service>: <basis points>}, confirm_duplicate?}`; `GET /admin/organizations?before=` (pages by id, the newest first) and `GET /admin/organizations/{id}` (contracts with their rates, the newest first, and the manager's masked phone and `accepted`); `POST /admin/organizations/{id}/contracts {contract, rates}`, `/suspend {reason}`, `/reactivate`, `/manager {phone}`, `/invitation`.
+- Middleware `platform-role:<role>[,<role>]`: one of them is enough.
+- Errors 422: `rate_required`, `organization_exists`, `contract_reference_taken`, `future_contract_exists`, `contract_starts_too_early`, `contract_starts_in_past`, `already_suspended`, `already_active`, `already_manager`, `already_accepted`.
+
+**Rules:**
+- Rates are whole numbers in JSON and are never converted: a text, a decimal, 0, a negative number or an unknown service is refused with the name of the field. A laboratory has only the service `laboratory`, a pharmacy only `pharmacy`, the others all four.
+- Contracts and rates are never changed or deleted, not even by the database owner: triggers refuse it. Only `ends_on` may come, or come earlier, and only together with a contract that starts the next day. A rate can be added only in the transaction of its contract. So a rate changes only through `ReplaceContract`.
+- A day in the past that had a contract keeps its rate, so a contract that replaces one starts today at the earliest. After a contract that has ended, a new one may start on any later day, also in the past, and the days between have no rate. While a contract waits to start, no other can be added.
+- The same name in the same city is refused unless `confirm_duplicate` is `true`.
+- A manager who has an active staff account keeps it as it is and gets a notice. Everyone else is invited.
+- Reasons for a suspension are the codes in `Organization::SUSPENSION_REASONS`; the audit entry is `organization_suspended_<reason>`.
 
 - [ ] **Step 1: Write failing tests**
 
@@ -247,17 +260,17 @@ public function test_database_itself_refuses_organization_without_contract() {
     $this->owner()->transaction(fn ($db) => $db->table('organizations')->insert($this->row()));
 }
 ```
-Also: `test_no_public_route_creates_an_organization`; `test_support_and_finance_cannot_create` (404); `test_rate_bounds_are_1_to_10000`; `test_missing_rate_reports_which_service_and_no_default_is_used`; `test_new_contract_keeps_old_rate_readable`; `test_overlapping_contracts_are_refused_by_database`; `test_manager_receives_invitation_after_commit_only`; `test_invitation_whose_job_was_lost_can_be_sent_again`.
+Also: `test_no_public_route_creates_an_organization`; `test_support_and_finance_cannot_create` (404); `test_rate_bounds_are_1_to_10000`; `test_missing_rate_reports_which_service_and_no_default_is_used`; `test_new_contract_keeps_old_rate_readable`; `test_overlapping_contracts_are_refused_by_database`; `test_manager_receives_invitation_after_commit_only`; `test_invitation_whose_job_was_lost_can_be_sent_again`; `test_two_replacements_at_once_make_one_contract`; `test_contracts_and_rates_never_change`; `test_only_administrators_write_and_only_they_and_finance_read`.
 - [ ] **Step 2:** Run → FAIL.
-- [ ] **Step 3: Implement.** A `DEFERRABLE INITIALLY DEFERRED` constraint trigger requires at least one contract with at least one rate per organization at commit. An exclusion constraint on `daterange(starts_on, ends_on, '[]')` prevents overlap. `administrator` writes; `administrator` and `finance` read; members are added in Task 7. A job lost after commit (queue down) leaves the organization saved and the manager uninvited, so an administrator can send the invitation again (`Invitations::send`); the earlier token then stops working. The transaction calls `Invitations::invite`, and the job, which holds the manager's id, `Invitations::send`. Audit `organization_created`, `contract_replaced`, `organization_suspended`.
+- [ ] **Step 3: Implement.** A `DEFERRABLE INITIALLY DEFERRED` constraint trigger requires at commit that each organization has a contract and a manager, and each contract a rate. No user can cause its error, so nothing maps it. An exclusion constraint on `daterange(starts_on, ends_on, '[]')` prevents overlap (extension `btree_gist`, in the schema `public`, which the application cannot use). `administrator` writes; `administrator` and `finance` read; members are added in Task 7. A job lost after commit (queue down) leaves the organization saved and the manager uninvited, so an administrator can send the invitation again (`Invitations::send`); the earlier token then stops working. The transaction calls `Invitations::invite`, and the job, which holds the manager's id, `Invitations::send`. Audit `organization_created`, `contract_replaced`, `organization_suspended_<reason>`, `organization_reactivated`, `organization_manager_replaced`.
 - [ ] **Step 4:** Run → PASS. Commit.
 
 ### Task 7: Staff memberships and isolation
 
-**Files:** Create `Organizations/{StaffMembership,StaffController,Branch}.php`, `Shared/Http/RequireOrganizationRole.php`, migration `create_branches_and_memberships`, `tests/Support/Actors.php`. Test: `tests/Feature/Organizations/{StaffTest,IsolationTest}.php`.
+**Files:** Create `Organizations/{StaffMembership,StaffController,Branch}.php`, `Shared/Http/RequireOrganizationRole.php`, migration `create_branches_and_member_access`, `tests/Support/Actors.php`. Test: `tests/Feature/Organizations/{StaffTest,IsolationTest}.php`.
 
 **Interfaces — Consumes:** `Invitations`, `Actor`, `two-factor`. **Produces:**
-- `branches(id, organization_id, name)`; `staff_memberships(id, organization_id, branch_id null, user_id, role, ended_at null)`; `role in ('manager','reception','doctor','laboratory','pharmacist')`.
+- `branches(id, organization_id, name)`; `staff_memberships` of Task 6 gets `branch_id null`, and a unique index against the same active role twice; `role in ('manager','reception','doctor','laboratory','pharmacist')`.
 - SQL `app.has_organization_role(organization uuid, roles text[]): boolean` — active membership **and** active organization.
 - Header `X-Organization-Id`, checked by `actor` before `app.organization_id` is set; middleware `organization-role:<role>[,<role>]`.
 - `GET|POST /organization/staff`, `DELETE /organization/staff/{id}`, `GET /auth/organizations` (staff only; `/me*` belongs to patients).
@@ -265,7 +278,7 @@ Also: `test_no_public_route_creates_an_organization`; `test_support_and_finance_
 
 - [ ] **Step 1: Write failing tests:** `test_manager_of_a_sees_nothing_of_b` (organizations, branches, contracts, staff: each through HTTP **and** a raw query inside `Actor::run`); `test_foreign_organization_header_is_404`; `test_removed_staff_loses_access_on_next_request` with the old token; `test_suspended_organization_blocks_all_its_staff`; `test_doctor_in_two_organizations_acts_in_one_at_a_time`; `test_membership_elsewhere_is_not_revealed` (A's manager inviting B's doctor gets the normal success, with no mention of B); `test_manager_cannot_grant_manager_or_change_self`; `test_manager_reads_own_rates_only`; `test_every_table_with_organization_id_forces_rls` (catalog query, so later tables are covered).
 - [ ] **Step 2:** Run → FAIL.
-- [ ] **Step 3: Implement.** Rows require `organization_id = app.current_organization_id()` and a role check. Only an administrator appoints managers. `RequirePlatformRole` runs its check as the user without an organization, so once `actor` sets one, the `/admin` routes must ignore `X-Organization-Id`. Staff whom a manager adds are invited by a job after the commit, never within the request: the answer is one and the same for active and pending people, so that it does not tell who already has an account. Add a send limit for each inviter. Ending a membership calls `Invitations::endIfWithoutWork`, and this migration replaces `app.end_invitation_without_work` so that an active membership counts as work. Two-factor of institution staff is reset by Medova's administrators only, never by the institution's manager: `TwoFactor::reset` already works for any staff account, but the present route reaches only people with a platform role.
+- [ ] **Step 3: Implement.** Rows require `organization_id = app.current_organization_id()` and a role check. Only an administrator appoints managers. `RequirePlatformRole` runs its check as the user without an organization, so once `actor` sets one, the `/admin` routes must ignore `X-Organization-Id`. Staff whom a manager adds are invited by a job after the commit, never within the request: the answer is one and the same for active and pending people, so that it does not tell who already has an account. Add a send limit for each inviter. Use `Invitations::sendAfterCommit` for that. Ending a membership calls `Invitations::endIfWithoutWork`, for which an active membership already counts as work. Two-factor of institution staff is reset by Medova's administrators only, never by the institution's manager: `TwoFactor::reset` already works for any staff account, but the present route reaches only people with a platform role.
 - [ ] **Step 4:** Run → PASS. Commit.
 
 ### Task 8: Consent requests and consents
@@ -338,7 +351,7 @@ Also: `test_no_public_route_creates_an_organization`; `test_support_and_finance_
 
 - A real SMS sender and a real email sender in place of `LogCodeSender`, which refuses to start outside development.
 - The scheduler (`schedule:run` every minute); without it expired registration data is not deleted.
-- A queue worker, restarted on each release; without it no recovery code is sent.
+- A queue worker, restarted on each release; without it no recovery code and no invitation of a manager is sent.
 - PHP with Argon2id, and `intl`.
 - PHP-FPM, or an equivalent that can end a response before the work after it (`fastcgi_finish_request`); otherwise the time of a wrong recovery code tells whether the account exists.
 - Trusted proxies set to the real load balancer; otherwise all users count as one client, or a client can choose its own address.
