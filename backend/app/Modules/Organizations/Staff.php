@@ -39,6 +39,20 @@ final class Staff
         return $membership;
     }
 
+    /**
+     * Patients read this name, so whoever answers for the institution corrects it, and never the person. All present roles
+     * there have one name. Other institutions keep theirs.
+     */
+    public static function rename(StaffMembership $membership, Request $request): StaffMembership
+    {
+        PlainText::normalizeInput($request, 'full_name');
+        $name = $request->validate(['full_name' => PersonName::fullRules()])['full_name'];
+        abort_if(StaffMembership::active($membership->organization_id)->where('user_id', $membership->user_id)->update(['full_name' => $name]) === 0, 404);
+        Audit::allowed('staff_name_changed', null, 'staff_membership', $membership->id);
+
+        return $membership->refresh();
+    }
+
     /** From the next request on. The person's account, sessions and other institutions are not touched. */
     public static function remove(StaffMembership $membership, string $by): void
     {

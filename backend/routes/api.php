@@ -69,7 +69,6 @@ Route::group(['accounts' => ['staff']], function () {
     // About the own memberships, before an institution is chosen.
     Route::get('/auth/organizations', [OwnMembershipController::class, 'index']);
     Route::delete('/auth/organizations/{organization}', [OwnMembershipController::class, 'leave'])->whereUuid('organization');
-    Route::patch('/auth/profile', [OwnMembershipController::class, 'rename']);
 
     // In the institution that X-Organization-Id names. Each route here says which of its roles it is for.
     Route::prefix('/organization')->whereUuid(['branch', 'membership', 'consentRequest'])->group(function () {
@@ -81,6 +80,7 @@ Route::group(['accounts' => ['staff']], function () {
             Route::patch('/branches/{branch}', [OwnOrganizationController::class, 'renameBranch']);
             Route::get('/staff', [StaffController::class, 'index']);
             Route::post('/staff', [StaffController::class, 'store']);
+            Route::patch('/staff/{membership}', [StaffController::class, 'rename']);
             Route::delete('/staff/{membership}', [StaffController::class, 'destroy']);
             Route::post('/staff/{membership}/invitation', [StaffController::class, 'invite']);
         });
@@ -98,6 +98,7 @@ Route::group(['accounts' => ['staff']], function () {
         Route::post('/organizations', [OrganizationController::class, 'store']);
         Route::get('/organizations/{organization}/staff', [OrganizationController::class, 'staff']);
         Route::post('/organizations/{organization}/staff', [OrganizationController::class, 'addStaff']);
+        Route::patch('/organizations/{organization}/staff/{membership}', [OrganizationController::class, 'renameStaff']);
         Route::delete('/organizations/{organization}/staff/{membership}', [OrganizationController::class, 'removeStaff']);
         Route::post('/organizations/{organization}/contracts', [OrganizationController::class, 'replaceContract']);
         Route::post('/organizations/{organization}/manager', [OrganizationController::class, 'replaceManager']);

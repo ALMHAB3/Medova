@@ -2,11 +2,8 @@
 
 namespace App\Modules\Organizations;
 
-use App\Modules\Accounts\PersonName;
 use App\Modules\Shared\ApiError;
 use App\Modules\Shared\Audit;
-use App\Modules\Shared\PlainText;
-use Illuminate\Http\Request;
 use Illuminate\Http\Response;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
@@ -37,17 +34,6 @@ final class OwnMembershipController
         }
         abort_unless($result === 'left', 404);
         Audit::allowed('organization_left', null, 'organization', $organization);
-
-        return response()->noContent();
-    }
-
-    /** In every institution where they work now. One that adds them later writes the name itself. */
-    public function rename(Request $request): Response
-    {
-        PlainText::normalizeInput($request, 'full_name');
-        $name = $request->validate(['full_name' => PersonName::fullRules()])['full_name'];
-        abort_unless(DB::scalar('select app.set_own_staff_name(?)', [$name]), 404);
-        Audit::allowed('staff_name_changed');
 
         return response()->noContent();
     }

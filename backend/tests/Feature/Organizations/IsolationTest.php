@@ -129,6 +129,7 @@ class IsolationTest extends TestCase
                 }
                 // Without a condition no row has to be readable, so only the policy for the update decides.
                 $this->assertSame($isManager ? 1 : 0, $this->attempt($person, $setting, fn () => DB::update("update branches set name = 'xx'")), "$where renames branches");
+                $this->assertSame($isManager ? $others : 0, $this->attempt($person, $setting, fn () => DB::update("update staff_memberships set full_name = 'xx'")), "$where renames staff");
                 $this->assertSame($isManager ? $others : 0, $this->attempt($person, $setting, fn () => DB::update('update staff_memberships set ended_at = now()')), "$where ends staff");
             }
         }
@@ -294,6 +295,7 @@ class IsolationTest extends TestCase
             'PATCH branches/{branch}' => 'manager',
             'GET staff' => 'manager',
             'POST staff' => 'manager',
+            'PATCH staff/{membership}' => 'manager',
             'DELETE staff/{membership}' => 'manager',
             'POST staff/{membership}/invitation' => 'manager',
             'POST consent-requests' => 'doctor',

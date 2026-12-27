@@ -46,6 +46,14 @@ final class OrganizationController
         return response()->json(self::shownStaff(Staff::add($organization, $person, $data), $person), 201);
     }
 
+    /** @return array<string, mixed> */
+    public function renameStaff(Request $request, string $organization, string $membership): array
+    {
+        $membership = Staff::rename(StaffMembership::active($organization)->findOrFail($membership), $request);
+
+        return self::shownStaff($membership, User::staff([$membership->user_id])->sole());
+    }
+
     public function removeStaff(Request $request, string $organization, string $membership): Response
     {
         $membership = StaffMembership::active($organization)->findOrFail($membership);

@@ -14,7 +14,8 @@ return new class extends Migration
             -- The application may touch neither of these tables, only call the functions: a row says whose file number was
             -- typed, or that it is nobody's, and the doctor must not learn that before the patient has approved.
             -- The keyed hash of the number finds an earlier request also when the number is unknown. A request belongs to
-            -- one membership, so it ends with it, and a doctor who is added again starts from nothing.
+            -- one membership, so it ends with it, and a doctor who is added again starts from nothing. The names are copies: what
+            -- the patient was shown must not change when someone is renamed.
             create table app.consent_requests (
                 id uuid primary key default uuidv7(),
                 patient_id uuid references app.patients (id),
@@ -22,6 +23,9 @@ return new class extends Migration
                 membership_id uuid not null,
                 doctor_user_id uuid not null,
                 organization_id uuid not null,
+                doctor_name text not null,
+                organization_name text not null,
+                branch_name text,
                 created_at timestamptz not null,
                 expires_at timestamptz not null,
                 answered_at timestamptz,
@@ -85,7 +89,9 @@ return new class extends Migration
                 $$;
 
             -- No row for whoever is not a doctor there. For an unknown number it does the same and says the same. The
-            -- membership is held first, here and in the answer, so that requests, answers and a removal come one after another.
+            -- membership is held first, so that requests, answers and a removal come one after another, and then the open request.
+            -- Last, the foreign key of the new one holds the patient, whom an answer holds before the membership. That is no
+            -- deadlock only because the two locks on the patient go together: never lock a patient "for update".
             create or replace function app.request_consent(p_file_number text, p_file_number_hash text) returns table (request_id uuid, valid_until timestamptz)
                 language plpgsql security definer set search_path = pg_catalog, app, pg_temp
                 as $$
@@ -104,8 +110,10 @@ return new class extends Migration
                     select id into patient from app.patients where file_number = p_file_number;
                     update app.consent_requests set answer = 'replaced', answered_at = moment
                     where membership_id = membership and file_number_hash = p_file_number_hash and answer is null;
-                    return query insert into app.consent_requests (patient_id, file_number_hash, membership_id, doctor_user_id, organization_id, created_at, expires_at)
-                        values (patient, p_file_number_hash, membership, app.current_user_id(), app.current_organization_id(), moment, moment + interval '15 minutes')
+                    return query insert into app.consent_requests (patient_id, file_number_hash, membership_id, doctor_user_id, organization_id, doctor_name, organization_name, branch_name, created_at, expires_at)
+                        select patient, p_file_number_hash, m.id, m.user_id, m.organization_id, m.full_name, o.name, b.name, moment, moment + interval '15 minutes'
+                        from app.staff_memberships m join app.organizations o on o.id = m.organization_id left join app.branches b on b.id = m.branch_id
+                        where m.id = membership
                         returning id, expires_at;
                 end $$;
 
@@ -124,17 +132,13 @@ return new class extends Migration
                         and app.doctor_is_at_work(r.membership_id)
                 $$;
 
-            -- What the patient sees of the doctor and the institution: names only, as that institution has them.
+            -- What the patient sees of the doctor and the institution: names only, as that institution had them at the request.
             create or replace function app.my_consent_requests() returns table (id uuid, doctor_name text, organization text, branch text, expires_at timestamptz)
                 language sql stable security definer set search_path = pg_catalog, app, pg_temp
                 as $$
-                    select r.id, m.full_name, o.name, b.name, r.expires_at
-                    from app.patients p
-                        join app.consent_requests r on r.patient_id = p.id
-                        join app.staff_memberships m on m.id = r.membership_id
-                        join app.organizations o on o.id = r.organization_id
-                        left join app.branches b on b.id = m.branch_id
-                    where p.user_id = app.current_user_id() and r.answer is null and clock_timestamp() < r.expires_at and app.doctor_is_at_work(m.id)
+                    select r.id, r.doctor_name, r.organization_name, r.branch_name, r.expires_at
+                    from app.patients p join app.consent_requests r on r.patient_id = p.id
+                    where p.user_id = app.current_user_id() and r.answer is null and clock_timestamp() < r.expires_at and app.doctor_is_at_work(r.membership_id)
                     order by r.id desc
                 $$;
 
@@ -144,12 +148,11 @@ return new class extends Migration
                 returns table (id uuid, doctor_name text, organization text, branch text, status text, granted_at timestamptz, expires_at timestamptz, revoked_at timestamptz)
                 language sql stable security definer set search_path = pg_catalog, app, pg_temp
                 as $$
-                    select c.id, m.full_name, o.name, b.name, s.status, c.granted_at, c.expires_at, c.revoked_at
+                    select c.id, r.doctor_name, r.organization_name, r.branch_name, s.status, c.granted_at, c.expires_at, c.revoked_at
                     from app.patients p
                         join app.consents c on c.patient_id = p.id
+                        join app.consent_requests r on r.id = c.request_id
                         join app.staff_memberships m on m.id = c.membership_id
-                        join app.organizations o on o.id = c.organization_id
-                        left join app.branches b on b.id = m.branch_id
                         cross join lateral (select case when c.revoked_at is not null then 'revoked' when m.ended_at < c.expires_at then 'ended'
                             when clock_timestamp() < c.expires_at then 'active' else 'expired' end as status) s
                     where p.user_id = app.current_user_id()
@@ -158,7 +161,8 @@ return new class extends Migration
                 $$;
 
             -- No row if the current user has no such request. Otherwise the answer that the request has now, or 'expired', and
-            -- whether this call gave it. The locks are always taken in this order: patient, membership, request.
+            -- whether this call gave it. Locks: the patient (never "for update", see app.request_consent), the membership, the
+            -- request.
             create or replace function app.answer_consent_request(p_id uuid, p_answer text) returns table (result text, changed boolean)
                 language plpgsql security definer set search_path = pg_catalog, app, pg_temp
                 as $$
@@ -226,6 +230,9 @@ return new class extends Migration
                         select patient_id, organization_id into new.patient_id, new.organization_id from app.consents where id = new.subject_id;
                     else
                         select patient_id, organization_id into new.patient_id, new.organization_id from app.consent_requests where id = new.subject_id;
+                    end if;
+                    if not found then
+                        raise exception 'the audit names no such consent' using errcode = 'foreign_key_violation';
                     end if;
                     return new;
                 end $$;

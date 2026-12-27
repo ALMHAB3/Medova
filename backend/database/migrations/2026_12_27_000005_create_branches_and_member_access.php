@@ -17,7 +17,7 @@ return new class extends Migration
             );
             create unique index branches_name on app.branches (organization_id, app.comparable_name(name));
 
-            -- The name is the one under which the person works here, as this institution wrote it or the person corrected it.
+            -- The name is the one under which the person works here, as this institution wrote it.
             -- What another institution wrote stays there.
             alter table app.staff_memberships
                 add column branch_id uuid,
@@ -67,7 +67,7 @@ return new class extends Migration
                     )
                 $$;
 
-            -- Before an institution is chosen no policy shows a membership, so these three are for the person's own ones only.
+            -- Before an institution is chosen no policy shows a membership, so these two are for the person's own ones only.
             create or replace function app.my_memberships() returns table (id uuid, name text, type text, city text, status text, full_name text, role text, branch_id uuid)
                 language sql stable security definer set search_path = pg_catalog, app, pg_temp
                 as $$
@@ -93,13 +93,19 @@ return new class extends Migration
                     return case when found then 'left' else 'absent' end;
                 end $$;
 
-            create or replace function app.set_own_staff_name(p_name text) returns boolean
-                language plpgsql security definer set search_path = pg_catalog, app, pg_temp
+            -- Patients read the name of a doctor, so the institution vouches for it and nobody changes the own one. The policy
+            -- for the update cannot say that, because a manager may end an own role.
+            create or replace function app.check_membership_name() returns trigger
+                language plpgsql
                 as $$
                 begin
-                    update app.staff_memberships set full_name = p_name where user_id = app.current_user_id() and ended_at is null;
-                    return found;
+                    if old.user_id = app.current_user_id() and not app.has_platform_role('administrator') then
+                        raise exception 'nobody changes the own name' using errcode = 'insufficient_privilege';
+                    end if;
+                    return new;
                 end $$;
+            create trigger check_name before update on app.staff_memberships
+                for each row when (old.full_name <> new.full_name) execute function app.check_membership_name();
 
             alter table app.branches enable row level security;
             alter table app.branches force row level security;
@@ -151,12 +157,12 @@ return new class extends Migration
                     and (select app.has_organization_role(app.current_organization_id(), '{manager}')));
 
             grant select, insert (organization_id, name), update (name) on app.branches to medova_app;
-            grant insert (branch_id, full_name) on app.staff_memberships to medova_app;
+            grant insert (branch_id, full_name), update (full_name) on app.staff_memberships to medova_app;
 
             revoke execute on function app.check_membership_role(), app.has_organization_role(uuid, text[]), app.my_memberships(),
-                app.leave_organization(uuid), app.set_own_staff_name(text) from public;
+                app.leave_organization(uuid) from public;
             grant execute on function app.has_organization_role(uuid, text[]), app.my_memberships(),
-                app.leave_organization(uuid), app.set_own_staff_name(text) to medova_app;
+                app.leave_organization(uuid) to medova_app;
             SQL);
     }
 
@@ -171,6 +177,7 @@ return new class extends Migration
             drop policy staff_memberships_manager_insert on app.staff_memberships;
             drop policy staff_memberships_manager_update on app.staff_memberships;
             drop trigger check_role on app.staff_memberships;
+            drop trigger check_name on app.staff_memberships;
             drop index app.staff_memberships_active_role;
             alter table app.staff_memberships drop column branch_id, drop column full_name;
             drop table app.branches;
@@ -184,7 +191,7 @@ return new class extends Migration
                     )
                 $$;
             drop function app.check_membership_role(), app.has_organization_role(uuid, text[]), app.my_memberships(),
-                app.leave_organization(uuid), app.set_own_staff_name(text);
+                app.leave_organization(uuid), app.check_membership_name();
             SQL);
     }
 };

@@ -3,7 +3,9 @@
 namespace Tests\Feature\Records;
 
 use App\Modules\Shared\Actor;
+use App\Modules\Shared\Audit;
 use App\Modules\Shared\FileNumber;
+use App\Modules\Shared\KeyedHash;
 use Closure;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
@@ -89,17 +91,21 @@ class ConsentTest extends TestCase
         foreach (['consent_requests', 'audit_logs'] as $table) {
             $this->assertStringNotContainsString(substr($unknown, 4), $this->owner()->table($table)->get()->toJson());
         }
+        // Anyone could try all numbers against an ordinary hash.
+        $this->assertSame([KeyedHash::of('consent.file_number', $real), KeyedHash::of('consent.file_number', $unknown)], $this->owner()->table('consent_requests')->orderBy('id')->pluck('file_number_hash')->all());
     }
 
     public function test_wrong_check_digit_is_422_before_any_lookup(): void
     {
-        config(['medova.limits.mistyped_file_numbers_per_doctor_per_hour' => 3]);
         $doctor = Actors::doctor();
         $number = $this->fileNumber(Actors::patient());
         $wrong = substr($number, 0, -1).(($number[-1] + 1) % 10);
 
         foreach ([$wrong, 'MDV-1', 'x'] as $typed) {
             $this->ask($doctor, $typed)->assertStatus(422)->assertJsonPath('error.code', 'invalid_file_number');
+        }
+        foreach (range(4, 20) as $i) {
+            $this->ask($doctor, $wrong)->assertStatus(422);
         }
         $this->ask($doctor, $wrong)->assertStatus(429);
 
@@ -244,7 +250,8 @@ class ConsentTest extends TestCase
         $elsewhere = $doctor->in(Actors::organization());
         Actors::member($elsewhere->organization, 'doctor', $doctor->id);
         $this->approved($elsewhere, $patient);
-        $this->assertSame(4, $this->owner()->table('consents')->count());
+        [$colleague] = $this->approved(Actors::doctor($doctor->organization), $patient);
+        $this->assertSame(5, $this->owner()->table('consents')->count());
 
         // The renewal lasts 24 hours from the approval.
         $this->age('consents', $first, '24 hours');
@@ -256,6 +263,7 @@ class ConsentTest extends TestCase
         $this->assertFalse($this->hasConsent($doctor, $patient));
         $this->assertTrue($this->hasConsent($elsewhere, $patient));
         $this->assertTrue($this->hasConsent($other, $patient));
+        $this->assertTrue($this->hasConsent($colleague, $patient));
     }
 
     /** Also when the older one, still on the screen, has expired. */
@@ -304,16 +312,35 @@ class ConsentTest extends TestCase
         $this->ask(Actors::doctor($doctor->organization), FileNumber::generate())->assertStatus(202);
     }
 
-    /** By all doctors together, so that a patient is not flooded, and for a number that nobody has as well. */
-    public function test_6th_request_in_an_hour_for_one_file_number_is_429(): void
+    /** Of one doctor, who must not be able to use up the limit of a patient for the others. */
+    public function test_4th_request_of_one_doctor_for_one_file_number_is_429(): void
     {
         $answers = [];
 
         foreach ([$this->fileNumber(Actors::patient()), FileNumber::generate()] as $number) {
-            foreach (range(1, 5) as $i) {
-                $this->ask(Actors::doctor(), $number)->assertStatus(202);
+            $doctor = Actors::doctor();
+            foreach (range(1, 3) as $i) {
+                $this->ask($doctor, $number)->assertStatus(202);
             }
-            $answers[] = $this->ask(Actors::doctor(), substr($number, 4))->assertStatus(429)->getContent();
+            $answers[] = $this->ask($doctor, substr($number, 4))->assertStatus(429)->getContent();
+            $this->ask($doctor, FileNumber::generate())->assertStatus(202);
+            $this->ask(Actors::doctor($doctor->organization), $number)->assertStatus(202);
+        }
+
+        $this->assertSame($answers[0], $answers[1]);
+    }
+
+    /** By all doctors together, so that a patient is not flooded, and for a number that nobody has as well. */
+    public function test_16th_request_in_an_hour_for_one_file_number_is_429(): void
+    {
+        $answers = [];
+
+        foreach ([$this->fileNumber(Actors::patient()), FileNumber::generate()] as $number) {
+            foreach (range(1, 15) as $i) {
+                $doctor = $i % 3 === 1 ? Actors::doctor() : $doctor;
+                $this->ask($doctor, $number)->assertStatus(202);
+            }
+            $answers[] = $this->ask(Actors::doctor(), $number)->assertStatus(429)->getContent();
         }
 
         $this->assertSame($answers[0], $answers[1]);
@@ -341,11 +368,13 @@ class ConsentTest extends TestCase
     {
         [$doctor, $patient, $consent] = $this->approved();
         $pending = $this->request($doctor, $patient);
+        $number = $this->fileNumber($patient);
         $set = fn (string $status) => $this->owner()->table('organizations')->where('id', $doctor->organization)->update(['status' => $status, 'suspension_reason' => $status === 'active' ? null : 'contract_breach']);
 
         $set('suspended');
 
         $this->assertFalse($this->hasConsent($doctor, $patient));
+        $this->assertSame(0, $this->attempt($doctor, fn () => count(DB::select('select * from app.request_consent(?, ?)', [$number, str_repeat('a', 64)]))));
         $this->answer($patient, $pending, 'approve')->assertStatus(422)->assertJsonPath('error.code', 'request_expired');
         $this->as($patient)->getJson(self::REQUESTS)->assertExactJson(['requests' => []]);
 
@@ -386,6 +415,98 @@ class ConsentTest extends TestCase
         $this->as($doctor)->getJson(self::ASK."/$pending")->assertStatus(404);
         $this->approved($doctor, $patient);
         $this->assertTrue($this->hasConsent($doctor, $patient));
+    }
+
+    /** Which of the two came first is what the patient reads, also later. */
+    public function test_a_consent_whose_doctor_left_is_ended_only_if_it_still_had_time(): void
+    {
+        $status = fn (SignedIn $patient) => $this->as($patient)->getJson(self::CONSENTS)->json('consents.0.status');
+        [$doctor, $patient, $consent] = $this->approved();
+        $this->age('consents', $consent, '23:59:59.5');
+        $this->leave($doctor);
+        $this->assertSame('ended', $status($patient));
+        usleep(600_000);
+        $this->assertSame('ended', $status($patient));
+
+        [$doctor, $patient, $consent] = $this->approved();
+        $this->age('consents', $consent, '25 hours');
+        $this->leave($doctor);
+        $this->assertSame('expired', $status($patient));
+    }
+
+    /** What the patient agreed to, or was asked, whatever is renamed afterwards. */
+    public function test_the_names_stay_as_they_were_when_the_doctor_asked(): void
+    {
+        [$doctor, $patient] = [Actors::doctor($organization = Actors::organization(name: 'مستشفى المثال')), Actors::patient()];
+        $branch = $this->owner()->table('branches')->insertGetId(['organization_id' => $organization, 'name' => 'فرع المثال']);
+        $member = fn () => $this->owner()->table('staff_memberships')->where('user_id', $doctor->id);
+        $member()->update(['full_name' => 'طبيب المثال', 'branch_id' => $branch]);
+        $names = ['doctor_name' => 'طبيب المثال', 'organization' => 'مستشفى المثال', 'branch' => 'فرع المثال'];
+        $shown = fn (string $url, string $list) => array_intersect_key($this->as($patient)->getJson($url)->assertOk()->json("$list.0"), $names);
+        $id = $this->request($doctor, $patient);
+
+        $member()->update(['full_name' => 'طبيب آخر', 'branch_id' => null]);
+        $this->owner()->table('organizations')->where('id', $organization)->update(['name' => 'مستشفى آخر']);
+        $this->owner()->table('branches')->update(['name' => 'فرع آخر']);
+
+        $this->assertSame($names, $shown(self::REQUESTS, 'requests'));
+        $this->answer($patient, $id, 'approve')->assertNoContent();
+        $this->assertSame($names, $shown(self::CONSENTS, 'consents'));
+    }
+
+    public function test_the_database_itself_keeps_the_times_and_answers_possible(): void
+    {
+        [$doctor, $patient, $consent] = $this->approved();
+        $open = $this->request($doctor, $patient);
+        $unknown = $this->ask($doctor, FileNumber::generate())->json('request_id');
+        $refuse = function (string $sql, string $id) {
+            try {
+                $this->owner()->update($sql, [$id]);
+                $this->fail("Accepted: $sql");
+            } catch (QueryException $e) {
+                $this->assertSame('23514', $e->getCode());
+            }
+        };
+
+        $refuse("update consents set expires_at = expires_at + interval '1 second' where id = ?", $consent);
+        $refuse("update consent_requests set expires_at = expires_at + interval '1 second' where id = ?", $open);
+        $refuse("update consent_requests set answer = 'approved', answered_at = expires_at where id = ?", $open);
+        $refuse("update consent_requests set answer = 'approved', answered_at = created_at where id = ?", $unknown);
+        $refuse("update consent_requests set answer = 'approved' where id = ?", $open);
+        $this->assertSame(1, $this->owner()->update("update consent_requests set answer = 'replaced', answered_at = expires_at where id = ?", [$unknown]));
+    }
+
+    /** An entry that names nobody would hide whose record it was about. */
+    public function test_an_audit_entry_about_an_unknown_consent_is_refused(): void
+    {
+        foreach (['consent', 'consent_request'] as $type) {
+            foreach ([(string) Str::uuid7(), null] as $id) {
+                $this->assertSame('23503', $this->attempt(Actors::patient(), fn () => Audit::allowed('consent_revoked', null, $type, $id)));
+            }
+        }
+    }
+
+    /** One connection has not committed yet: what must wait for it does, and what must not does not. */
+    public function test_the_locks_that_keep_answers_requests_and_removals_in_order(): void
+    {
+        [$doctor, $patient, $consent] = $this->approved();
+        [$renewal, $number] = [$this->request($doctor, $patient), $this->fileNumber($patient)];
+        $colleague = Actors::doctor($doctor->organization);
+        $membership = $this->owner()->table('staff_memberships')->where('user_id', $doctor->id)->value('id');
+        $manager = Actors::manager($doctor->organization);
+        $hash = str_repeat('a', 64);
+        $approve = fn ($db) => $db->select("select * from app.answer_consent_request(?, 'approved')", [$renewal]);
+        $revoke = fn ($db) => $db->select('select app.revoke_consent(?)', [$consent]);
+        $ask = fn ($db) => $db->select('select * from app.request_consent(?, ?)', [$number, $hash]);
+        $remove = fn ($db) => $db->update('update staff_memberships set ended_at = now() where id = ?', [$membership]);
+
+        $this->assertSame('55P03', $this->whileOpen($patient, $approve, $patient, $revoke));
+        $this->assertSame('55P03', $this->whileOpen($patient, $revoke, $patient, $approve));
+        $this->assertSame('55P03', $this->whileOpen($patient, $approve, $manager, $remove));
+        $this->assertSame('55P03', $this->whileOpen($doctor, $ask, $manager, $remove));
+        // The foreign key of a new request holds the patient too, but only against a change of the key.
+        $this->assertCount(1, $this->whileOpen($patient, $approve, $colleague, $ask));
+        $this->assertCount(1, $this->whileOpen($colleague, $ask, $patient, $approve));
     }
 
     public function test_a_long_history_shows_what_is_active_first(): void
@@ -569,11 +690,36 @@ class ConsentTest extends TestCase
         [$doctor, $patient] = [Actors::doctor(), Actors::patient()];
 
         foreach ([$this->fileNumber($patient), FileNumber::generate()] as $number) {
-            $this->assertSame([202, 202, 202, 202], $this->parallel(array_fill(0, 4, fn () => $this->ask($doctor, $number)->status())));
+            $this->assertSame([202, 202, 202], $this->parallel(array_fill(0, 3, fn () => $this->ask($doctor, $number)->status())));
         }
 
         $this->as($patient)->getJson(self::REQUESTS)->assertJsonCount(1, 'requests');
         $this->assertSame(2, $this->owner()->table('consent_requests')->whereNull('answer')->count());
+    }
+
+    private function leave(SignedIn $doctor): void
+    {
+        $this->as($doctor)->deleteJson("/api/v1/auth/organizations/$doctor->organization")->assertNoContent();
+    }
+
+    /** What $then does while $first is not committed: its result, or 55P03 if it had to wait. Nothing is kept. */
+    private function whileOpen(SignedIn $who, Closure $first, SignedIn $other, Closure $then): mixed
+    {
+        $owner = $this->owner();
+        $owner->beginTransaction();
+
+        try {
+            $owner->select("select set_config('app.user_id', ?, true), set_config('app.organization_id', ?, true)", [$who->id, $who->organization ?? '']);
+            $first($owner);
+
+            return $this->attempt($other, function () use ($then) {
+                DB::statement("set local lock_timeout = '150ms'");
+
+                return $then(DB::connection());
+            });
+        } finally {
+            $owner->rollBack();
+        }
     }
 
     private function ask(SignedIn $doctor, mixed $number): TestResponse

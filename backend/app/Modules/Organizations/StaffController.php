@@ -56,6 +56,18 @@ final class StaffController
         return response()->noContent(202);
     }
 
+    /** @return array<string, mixed> */
+    public function rename(Request $request, string $membership): array
+    {
+        $membership = StaffMembership::active(Actor::organizationId())->findOrFail($membership);
+
+        if ($membership->user_id === $request->user()->id) {
+            throw new ApiError('own_membership', 'لا يمكنك تغيير اسمك بنفسك. اطلب ذلك من إدارة مدوفا.', 422);
+        }
+
+        return Staff::rename($membership, $request)->shown(User::staff([$membership->user_id])->sole());
+    }
+
     /** The own ones too, but that of the manager. */
     public function destroy(Request $request, string $membership): Response
     {

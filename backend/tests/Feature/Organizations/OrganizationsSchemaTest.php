@@ -41,7 +41,7 @@ class OrganizationsSchemaTest extends TestCase
             'organizations INSERT' => 'name,type,city',
             'organizations UPDATE' => 'status,suspension_reason',
             'staff_memberships INSERT' => 'organization_id,user_id,role,branch_id,full_name',
-            'staff_memberships UPDATE' => 'ended_at',
+            'staff_memberships UPDATE' => 'ended_at,full_name',
         ], array_column($rights, 'columns', 'p'));
         foreach (['organizations', 'institution_contracts', 'commission_rates', 'staff_memberships', 'branches'] as $table) {
             $this->assertSame([true, false, false], array_map(fn (string $right) => $this->owner()->scalar("select has_table_privilege('medova_app', 'app.$table', ?)", [$right]), ['select', 'delete', 'truncate']));

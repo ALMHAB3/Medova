@@ -367,38 +367,74 @@ class StaffTest extends TestCase
         $leave($doctor, $elsewhere)->assertNoContent();
     }
 
-    /** A name is what an institution wrote, until the person corrects it: then it is theirs everywhere they work. */
-    public function test_a_person_corrects_the_own_name(): void
+    /** Patients read this name, so the institution vouches for it. In another institution the person keeps the one from there. */
+    public function test_a_manager_corrects_the_name_of_others_in_the_own_institution(): void
     {
         [$a, $b] = [Actors::manager(), Actors::manager()];
         $doctor = Actors::doctor($a->organization);
+        Actors::member($a->organization, 'reception', $doctor->id);
+        Actors::member($a->organization, 'laboratory', $doctor->id);
         Actors::member($b->organization, 'doctor', $doctor->id);
-        $rename = fn (SignedIn $who, mixed $name) => $this->as($who)->patchJson('/api/v1/auth/profile', ['full_name' => $name]);
+        Actors::member($a->organization, 'doctor', $a->id);
+        $this->owner()->table('staff_memberships')->where('user_id', $doctor->id)->where('role', 'laboratory')->update(['ended_at' => now()]);
+        $id = $this->membership($doctor, $a->organization);
+        $rename = fn (SignedIn $who, string $id, mixed $name = 'عمر الاختبار') => $this->as($who)->patchJson(self::URL."/staff/$id", ['full_name' => $name]);
 
         foreach ([null, 'x', 'Test 2', ['x'], str_repeat('م', 121)] as $name) {
-            $rename($doctor, $name)->assertStatus(422)->assertJsonPath('error.fields', fn (array $fields) => array_keys($fields) === ['full_name']);
+            $rename($a, $id, $name)->assertStatus(422)->assertJsonPath('error.fields', fn (array $fields) => array_keys($fields) === ['full_name']);
         }
-        $rename($doctor, ' عمر  الاختبـار')->assertNoContent();
+        $rename($a, $id, ' عمر  الاختبـار')->assertOk()->assertExactJson(['id' => $id, 'full_name' => 'عمر الاختبار', 'phone' => $this->staffOf($a)[2]['phone'], 'role' => 'doctor', 'branch_id' => null]);
 
-        foreach ([$a, $b] as $manager) {
-            $this->assertSame('عمر الاختبار', $this->staffOf($manager)[0]['full_name']);
-            $this->assertNotSame('عمر الاختبار', $this->staffOf($manager)[1]['full_name']);
+        // What has ended is history, under the name of its time.
+        $names = fn (string $organization) => $this->owner()->table('staff_memberships')->where('organization_id', $organization)->where('user_id', $doctor->id)->orderBy('role')->pluck('full_name', 'role')->all();
+        $this->assertSame(['doctor' => 'عمر الاختبار', 'laboratory' => 'موظف الاختبار', 'reception' => 'عمر الاختبار'], $names($a->organization));
+        $this->assertSame(['doctor' => 'موظف الاختبار'], $names($b->organization));
+        $this->assertSame([['allowed', 'staff_name_changed', $a->id, $id]], $this->audit('staff%'));
+
+        // Not the own one, in any role, and nobody else's elsewhere.
+        foreach (['manager', 'doctor'] as $role) {
+            $rename($a, $this->membership($a, $a->organization, $role))->assertStatus(422)->assertJsonPath('error.code', 'own_membership');
         }
-        $this->assertSame([['allowed', 'staff_name_changed', $doctor->id, null]], $this->audit('staff%'));
-        $rename(Actors::administrator(), 'عمر الاختبار')->assertStatus(404); // Works in no institution, so there is no name.
-        $this->assertState('42501', fn () => Actor::run($a->id, $a->organization, fn () => DB::table('staff_memberships')->update(['full_name' => 'xx'])));
+        $rename($a, $this->membership($doctor, $b->organization))->assertStatus(404);
+        $rename($a, $this->membership($doctor, $a->organization, 'laboratory'))->assertStatus(404);
+        $rename($doctor, $id)->assertStatus(404);
+        $this->as($doctor)->patchJson('/api/v1/auth/profile', ['full_name' => 'اسم آخر'])->assertStatus(404);
     }
 
-    /** What has ended is history, under the name of its time. */
-    public function test_correcting_the_name_leaves_ended_roles_as_they_were(): void
+    public function test_an_administrator_corrects_the_name_of_anyone_there(): void
     {
-        $doctor = Actors::doctor();
-        Actors::member($doctor->organization, 'laboratory', $doctor->id);
-        $this->owner()->table('staff_memberships')->where('user_id', $doctor->id)->where('role', 'doctor')->update(['ended_at' => now()]);
+        $administrator = Actors::administrator();
+        [$a, $b] = [Actors::manager(), Actors::manager()];
+        $doctor = Actors::doctor($a->organization);
+        Actors::member($a->organization, 'doctor', $a->id);
+        Actors::member($b->organization, 'doctor', $a->id);
+        $rename = fn (SignedIn $who, string $organization, string $id) => $this->as($who)->patchJson("/api/v1/admin/organizations/$organization/staff/$id", ['full_name' => 'عمر الاختبار']);
+        [$own, $others] = [$this->membership($a, $a->organization, 'manager'), $this->membership($doctor, $a->organization)];
 
-        $this->as($doctor)->patchJson('/api/v1/auth/profile', ['full_name' => 'عمر الاختبار'])->assertNoContent();
+        foreach ([$own, $others] as $id) {
+            $rename($administrator, $a->organization, $id)->assertOk()->assertJsonPath('id', $id)->assertJsonPath('full_name', 'عمر الاختبار')->assertJsonPath('accepted', true);
+        }
 
-        $this->assertSame(['موظف الاختبار', 'عمر الاختبار'], $this->owner()->table('staff_memberships')->where('user_id', $doctor->id)->orderBy('id')->pluck('full_name')->all());
+        $this->assertSame(['عمر الاختبار'], array_unique(array_column($this->staffOf($a), 'full_name')));
+        $this->assertSame(['موظف الاختبار'], array_unique(array_column($this->staffOf($b), 'full_name')));
+        $this->assertSame([['allowed', 'staff_name_changed', $administrator->id, $own], ['allowed', 'staff_name_changed', $administrator->id, $others]], $this->audit('staff%'));
+        $rename($administrator, $b->organization, $own)->assertStatus(404);
+        foreach ([Actors::support(), Actors::finance(), $a] as $other) {
+            $rename($other, $a->organization, $others)->assertStatus(404);
+        }
+    }
+
+    /** By SQL. That others may not, and not elsewhere, is in IsolationTest. */
+    public function test_the_database_lets_no_manager_change_the_own_name(): void
+    {
+        $manager = Actors::manager();
+        Actors::doctor($manager->organization);
+        Actors::member($manager->organization, 'doctor', $manager->id);
+        $own = fn () => Actor::run($manager->id, $manager->organization, fn () => DB::table('staff_memberships')->where('user_id', $manager->id)->where('role', 'doctor')->update(['full_name' => 'xx']));
+
+        $this->assertState('42501', $own);
+        $this->assertSame(1, Actor::run($manager->id, $manager->organization, fn () => DB::table('staff_memberships')->where('user_id', '<>', $manager->id)->update(['full_name' => 'xx'])));
+        $this->assertSame(1, Actor::run($manager->id, $manager->organization, fn () => DB::table('staff_memberships')->where('user_id', $manager->id)->where('role', 'doctor')->update(['ended_at' => now()])));
     }
 
     /** In a small clinic the doctor is often the manager, who may not give a role to themselves. */
@@ -623,6 +659,11 @@ class StaffTest extends TestCase
     private function staffOf(SignedIn $manager): array
     {
         return $this->as($manager)->getJson(self::URL.'/staff')->assertOk()->json('staff');
+    }
+
+    private function membership(SignedIn $person, string $organization, string $role = 'doctor'): string
+    {
+        return $this->owner()->table('staff_memberships')->where('organization_id', $organization)->where('user_id', $person->id)->where('role', $role)->value('id');
     }
 
     private function managerRow(SignedIn $manager): array

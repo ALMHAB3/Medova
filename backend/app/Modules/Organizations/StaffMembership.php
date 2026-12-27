@@ -15,7 +15,7 @@ use Illuminate\Database\UniqueConstraintViolationException;
  * of an institution to its manager, the own ones to others, and those of managers to finance. A manager gives roles to
  * others, and ends all but that of a manager.
  *
- * full_name is what the institution wrote when it added the person, or what the person corrected. It is kept for each
+ * full_name is what the institution wrote when it added the person, or corrected later. It is kept for each
  * institution, because whoever types a phone must not learn under which name its owner works elsewhere, or that they do.
  */
 class StaffMembership extends Model

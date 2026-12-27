@@ -33,6 +33,7 @@ final class DoctorConsentController
         }
         RateLimit::take([
             ['consent-requests', $doctor, config('medova.limits.consent_requests_per_doctor_per_hour'), 3600],
+            ['doctor-file-number-requests', "$doctor:$number", config('medova.limits.consent_requests_per_doctor_and_file_number_per_hour'), 3600],
             ['file-number-requests', $number, config('medova.limits.consent_requests_per_file_number_per_hour'), 3600],
         ]);
         $made = DB::selectOne('select * from app.request_consent(?, ?)', [$number, KeyedHash::of('consent.file_number', $number)]) ?? abort(404);
