@@ -16,6 +16,11 @@ class PersonalAccessToken extends SanctumToken
     /** The database creates the id. */
     protected $keyType = 'string';
 
+    protected function casts(): array
+    {
+        return ['two_factor_passed_at' => 'immutable_datetime'];
+    }
+
     /** PostgreSQL would raise an error for an id that is not a UUID; it is simply an unknown token. */
     public static function findToken($token)
     {

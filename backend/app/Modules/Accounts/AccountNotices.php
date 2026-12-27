@@ -10,6 +10,15 @@ use Symfony\Component\HttpKernel\Exception\TooManyRequestsHttpException;
 /** Tells the owner of an account what happened to it. */
 final class AccountNotices
 {
+    /** @param  string  $account  patient or staff: the same phone may have an account of each kind */
+    public static function text(string $notice, string $account): string
+    {
+        return __("notices.$notice", ['account' => match ($account) {
+            'patient' => 'حساب المريض',
+            'staff' => 'حساب العمل',
+        }]);
+    }
+
     /**
      * Sends to every contact that is verified in $user, which must be as it was before the change: so a replaced
      * contact hears of it too. A queued job sends after the commit, and nothing that fails here stops the action.
@@ -30,7 +39,7 @@ final class AccountNotices
             $column = User::contactColumn($channel);
 
             if ($user->{"{$column}_verified_at"} !== null) {
-                SendNotice::dispatch($channel, $user->$column, $what);
+                SendNotice::dispatch($channel, $user->$column, $what, $user->kind);
             }
         }
     }

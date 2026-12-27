@@ -68,7 +68,9 @@ class LoginTest extends TestCase
             'unverified email' => [['login' => 'test@example.com']],
             'username' => [['login' => 'test_user']],
             'malformed' => [['login' => '12 !']],
-            'staff without a password' => [['login' => '0920000009']],
+            'staff without a password' => [['app' => 'staff', 'login' => '0920000009']],
+            'staff in the app of patients' => [['login' => '0920000009']],
+            'patient in the app of staff' => [['app' => 'staff']],
             'new device' => [['password' => 'wrong password', 'device_id' => self::NEW_DEVICE]],
         ];
     }
@@ -83,6 +85,8 @@ class LoginTest extends TestCase
         $this->assertSame([['denied', 'login_failed', null, $this->userId()], ['denied', 'login_failed', null, null]], $this->audit('login%'));
     }
 
+    #[TestWith([['app' => null]])]
+    #[TestWith([['app' => 'doctor']])]
     #[TestWith([['login' => null]])]
     #[TestWith([['login' => ['0910000001']]])]
     #[TestWith([['password' => null]])]
@@ -370,7 +374,7 @@ class LoginTest extends TestCase
         $this->staffWithoutPassword();
         $this->owner()->table('users')->update(['password' => Hash::make(self::PASSWORD)]);
 
-        $this->login(['login' => '0920000009'])->assertOk();
+        $this->login(['app' => 'staff', 'login' => '0920000009'])->assertOk();
 
         $this->assertEqualsWithDelta(time() + 12 * 3600, strtotime($this->owner()->table('personal_access_tokens')->value('expires_at')), 30);
     }

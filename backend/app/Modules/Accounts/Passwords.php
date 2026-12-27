@@ -39,13 +39,14 @@ final class Passwords
      * For a login from a device that the account does not know. Without a user or a password it compares with a hash
      * that nothing fits, which costs the same.
      *
+     * @param  string  $kind  patient or staff: guesses in one app do not lock the other
      * @param  string  $login  whose failures are counted together, whether or not it is an account
      */
-    public static function check(?User $user, string $password, string $login): bool
+    public static function check(?User $user, string $password, string $kind, string $login): bool
     {
         return self::compare($user, $password, [
-            ['password-failures', "login:$login", config('medova.limits.password_failures_per_account_per_15_minutes'), 900],
-            ['password-failures-by', ClientKey::current() ?? 'unknown', config('medova.limits.password_failures_per_client_per_15_minutes'), 900],
+            ['password-failures', "login:$kind:$login", config('medova.limits.password_failures_per_account_per_15_minutes'), 900],
+            ['password-failures-by', "$kind:".(ClientKey::current() ?? 'unknown'), config('medova.limits.password_failures_per_client_per_15_minutes'), 900],
         ]);
     }
 

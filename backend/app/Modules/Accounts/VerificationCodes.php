@@ -13,31 +13,31 @@ use Throwable;
 
 /**
  * Six-digit codes that prove someone holds a phone or an email. The table is closed to the application: it is
- * reached only through the functions of its migration, by the id of one challenge. The purpose decides there how
- * long a code lives: 48 hours for an invitation, otherwise 10 minutes.
+ * reached only through the functions of its migration, by the id of one challenge. A code lives 10 minutes.
  */
 final class VerificationCodes
 {
     public function __construct(private readonly Delivery $delivery) {}
 
     /**
-     * Sends a code and returns the challenge id. A new invitation ends the earlier ones to the same destination.
-     * Nothing else does: anyone can start a registration or recovery, and could so cancel the owner's code.
+     * Sends a code and returns the challenge id. It does not end the earlier ones to the same destination: anyone
+     * can start a registration or recovery, and could so cancel the owner's code.
      *
      * @param  array<string, mixed>|Closure(): array<string, mixed>  $payload  kept encrypted and returned by consume;
      *                                                                         a closure runs only if the send is allowed
-     * @param  ?string  $notice  sends this notice instead of a code. The challenge then looks real, but no code fits it.
+     * @param  ?User  $owner  who has this contact already. Gets a notice instead of a code; the challenge then looks
+     *                        real, but no code fits it.
      */
-    public function issue(string $purpose, string $channel, string $to, array|Closure $payload = [], ?string $notice = null): string
+    public function issue(string $purpose, string $channel, string $to, array|Closure $payload = [], ?User $owner = null): string
     {
         $this->refuseTransaction(); // The provider may be slow, and its answer cannot be rolled back.
         $giveBack = $this->countSend($purpose, $channel, $to);
         $id = null;
 
         try {
-            $code = $notice === null ? $this->newCode() : null;
+            $code = $owner ? null : $this->newCode();
             $id = $this->create($purpose, $channel, $to, value($payload), $code);
-            $notice === null ? $this->delivery->code($channel, $to, $code) : $this->delivery->notice($channel, $to, $notice);
+            $owner ? $this->delivery->notice($channel, $to, 'account_exists', $owner->kind) : $this->delivery->code($channel, $to, $code);
         } catch (Throwable $e) {
             $giveBack();
             if ($id !== null) {
@@ -45,10 +45,6 @@ final class VerificationCodes
             }
 
             throw $e;
-        }
-
-        if ($purpose === 'invitation') {
-            DB::select('select app.replace_earlier_invitations(?)', [$id]);
         }
 
         return $id;

@@ -52,11 +52,11 @@ class VerificationCodesTest extends TestCase
             $this->assertThrows(fn () => DB::statement($sql), fn (QueryException $e) => $e->getCode() === '42501');
         }
 
-        $tables = $this->owner()->select("select relname from pg_class where relnamespace = 'app'::regnamespace and relname in ('patients', 'verification_codes', 'users', 'known_devices') and relrowsecurity and relforcerowsecurity");
-        $this->assertCount(4, $tables);
+        $tables = $this->owner()->select("select relname from pg_class where relnamespace = 'app'::regnamespace and relname in ('patients', 'verification_codes', 'users', 'known_devices', 'platform_roles', 'staff_invitations', 'two_factor_secrets', 'two_factor_recovery_codes') and relrowsecurity and relforcerowsecurity");
+        $this->assertCount(8, $tables);
 
         $functions = $this->owner()->select("select proconfig, proacl::text as acl from pg_proc where pronamespace = 'app'::regnamespace and prosecdef");
-        $this->assertGreaterThanOrEqual(6, count($functions));
+        $this->assertGreaterThanOrEqual(13, count($functions));
         foreach ($functions as $function) {
             $this->assertStringContainsString('search_path=pg_catalog, app, pg_temp', $function->proconfig);
             $this->assertDoesNotMatchRegularExpression('/[{,]=X/', $function->acl); // An entry without a name is PUBLIC.
@@ -252,30 +252,11 @@ class VerificationCodesTest extends TestCase
         $this->verify($id, $this->sender->lastCode())->assertStatus(422)->assertJsonPath('error.code', 'invalid_code');
     }
 
-    public function test_an_invitation_lives_48_hours_and_everything_else_10_minutes(): void
+    public function test_a_code_lives_10_minutes(): void
     {
-        foreach (['registration' => 600, 'recovery' => 600, 'invitation' => 172800] as $purpose => $seconds) {
-            $id = $this->codes()->issue($purpose, 'sms', self::PHONE);
-            $this->assertEqualsWithDelta($seconds, $this->owner()->scalar('select extract(epoch from expires_at - uuid_extract_timestamp(id)) from verification_codes where id = ?', [$id]), 1);
-        }
-    }
+        $this->codes()->issue('some_purpose', 'sms', self::PHONE);
 
-    public function test_a_new_invitation_replaces_the_earlier_one_once_it_is_sent(): void
-    {
-        $first = $this->codes()->issue('invitation', 'sms', self::PHONE, ['n' => 1]);
-        $firstCode = $this->sender->lastCode();
-        $other = $this->codes()->issue('invitation', 'sms', '+218910000002', ['n' => 2]);
-        $otherCode = $this->sender->lastCode();
-
-        $this->sender->down = true;
-        $this->assertThrows(fn () => $this->codes()->issue('invitation', 'sms', self::PHONE), ApiError::class);
-        $this->assertSame(2, $this->owner()->table('verification_codes')->count());
-
-        $this->sender->down = false;
-        $second = $this->codes()->issue('invitation', 'sms', self::PHONE, ['n' => 3]);
-        $this->assertInvalid($first, 'invitation', $firstCode);
-        $this->assertSame(['n' => 3], $this->codes()->consume($second, 'invitation', $this->sender->lastCode()));
-        $this->assertSame(['n' => 2], $this->codes()->consume($other, 'invitation', $otherCode));
+        $this->assertEqualsWithDelta(600, $this->owner()->scalar('select extract(epoch from expires_at - uuid_extract_timestamp(id)) from verification_codes'), 1);
     }
 
     /** Anyone can start these for someone else's phone, so a new one must not cancel the owner's code. */

@@ -3,8 +3,8 @@
 namespace App\Modules\Accounts;
 
 use Illuminate\Http\Request;
-use Illuminate\Support\Str;
 
+/** Of patients only. */
 final class ProfileController
 {
     /** @return array<string, mixed> */
@@ -15,12 +15,12 @@ final class ProfileController
 
         return [
             'username' => $user->username,
-            'phone' => ['masked' => Str::mask($user->phone, '*', 6, 5), 'verified' => $user->phone_verified_at !== null],
+            'phone' => ['masked' => Contact::mask('sms', $user->phone), 'verified' => $user->phone_verified_at !== null],
             'email' => $user->email === null ? null : [
-                'masked' => $user->email[0].'***'.strrchr($user->email, '@'),
+                'masked' => Contact::mask('email', $user->email),
                 'verified' => $user->email_verified_at !== null,
             ],
-            // Null for staff. The condition repeats the row policy, which later tasks widen for doctors.
+            // The condition repeats the row policy, which later tasks widen for doctors.
             'patient' => Patient::query()->where('user_id', $user->id)->first(['file_number', 'first_name', 'father_name', 'family_name']),
         ];
     }

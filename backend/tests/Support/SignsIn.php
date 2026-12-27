@@ -21,19 +21,19 @@ trait SignsIn
     protected function login(array $change = []): TestResponse
     {
         return $this->as(null)->postJson('/api/v1/auth/login', $change + [
-            'login' => '0910000001', 'password' => self::PASSWORD, 'device_id' => self::REGISTERED,
+            'app' => 'patient', 'login' => '0910000001', 'password' => self::PASSWORD, 'device_id' => self::REGISTERED,
         ]);
     }
 
     /** Asks for a code and returns the challenge id. */
-    protected function recover(string $login = '0910000001'): string
+    protected function recover(string $login = '0910000001', string $app = 'patient'): string
     {
-        return $this->as(null)->postJson('/api/v1/auth/recover', ['login' => $login])->assertStatus(202)->json('challenge_id');
+        return $this->as(null)->postJson('/api/v1/auth/recover', ['app' => $app, 'login' => $login])->assertStatus(202)->json('challenge_id');
     }
 
-    protected function completeRecovery(string $challenge, ?string $code = null, string $password = self::NEW_PASSWORD): TestResponse
+    protected function completeRecovery(string $challenge, ?string $code = null, string $password = self::NEW_PASSWORD, string $app = 'patient'): TestResponse
     {
-        return $this->as(null)->postJson('/api/v1/auth/recover/complete', ['challenge_id' => $challenge, 'code' => $code ?? $this->sender->lastCode(), 'password' => $password]);
+        return $this->as(null)->postJson('/api/v1/auth/recover/complete', ['app' => $app, 'challenge_id' => $challenge, 'code' => $code ?? $this->sender->lastCode(), 'password' => $password]);
     }
 
     protected function changePassword(string $token, string $current = self::PASSWORD, string $new = self::NEW_PASSWORD): TestResponse
@@ -43,12 +43,12 @@ trait SignsIn
 
     protected function addContact(string $token, string $channel, string $to, string $password = self::PASSWORD): TestResponse
     {
-        return $this->as($token)->postJson('/api/v1/me/contacts', ['channel' => $channel, 'to' => $to, 'password' => $password]);
+        return $this->as($token)->postJson('/api/v1/auth/contacts', ['channel' => $channel, 'to' => $to, 'password' => $password]);
     }
 
     protected function confirmContact(string $token, string $challenge, ?string $code = null): TestResponse
     {
-        return $this->as($token)->postJson('/api/v1/me/contacts/verify', ['challenge_id' => $challenge, 'code' => $code ?? $this->sender->lastCode()]);
+        return $this->as($token)->postJson('/api/v1/auth/contacts/verify', ['challenge_id' => $challenge, 'code' => $code ?? $this->sender->lastCode()]);
     }
 
     /** Each call is a new request, but the guard would otherwise remember the previous user. */

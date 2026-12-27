@@ -53,6 +53,17 @@ final class Sessions
         return self::of($user)->whereKey($id)->delete() === 1;
     }
 
+    /** Of this session only: the next login needs two-factor again. */
+    public static function passTwoFactor(User $user): void
+    {
+        self::of($user)->whereKey($user->currentAccessToken()->id)->update(['two_factor_passed_at' => now()]);
+    }
+
+    public static function hasPassedTwoFactor(User $user): bool
+    {
+        return $user->currentAccessToken()->two_factor_passed_at !== null;
+    }
+
     public static function endOthers(User $user): void
     {
         self::of($user)->whereKeyNot($user->currentAccessToken()->id)->delete();

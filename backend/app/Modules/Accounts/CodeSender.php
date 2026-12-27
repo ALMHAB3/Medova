@@ -11,9 +11,17 @@ interface CodeSender
     /**
      * Sends a short message that holds no code.
      *
-     * @param  string  $notice  which message: a key of lang/ar/notices.php, where its text is
+     * @param  string  $notice  which message, and
+     * @param  string  $account  about which account of the person, patient or staff: AccountNotices::text gives the text
      *
      * @throws CodeDeliveryFailed
      */
-    public function notice(string $channel, string $to, string $notice): void;
+    public function notice(string $channel, string $to, string $notice, string $account): void;
+
+    /**
+     * Sends the token with which a person sets the password of a new staff account, always to a phone.
+     *
+     * @throws CodeDeliveryFailed
+     */
+    public function invitation(string $phone, string $token): void;
 }

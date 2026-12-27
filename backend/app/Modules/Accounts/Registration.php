@@ -18,7 +18,7 @@ final class Registration
     public function __construct(private readonly VerificationCodes $codes) {}
 
     /**
-     * Returns the challenge id. If the contact that would get the code already belongs to an account, the answer is
+     * Returns the challenge id. If the contact that would get the code already belongs to a patient, the answer is
      * the same, and the owner is told. The other contact stays unverified, so it does not matter whose it is.
      *
      * @param  array<string, ?string>  $data  as validated by RegisterRequest
@@ -30,7 +30,6 @@ final class Registration
         }
 
         $to = $data[User::contactColumn($data['channel'])];
-        $taken = User::findByVerified($data['channel'], $to) !== null;
 
         return $this->codes->issue(
             self::PURPOSE,
@@ -38,7 +37,7 @@ final class Registration
             $to,
             // Hashing is slow on purpose, so it waits until the send limit has been passed.
             fn () => ['password' => Hash::make($data['password'])] + $data,
-            $taken ? 'account_exists' : null,
+            User::findByVerified('patient', $data['channel'], $to),
         );
     }
 

@@ -47,10 +47,10 @@ class BindActorTest extends TestCase
     public function test_the_actor_is_set_after_login_and_before_route_bindings(): void
     {
         Route::bind('probe', fn () => $this->currentUser());
-        Route::get('/api/v1/_bound/{probe}', fn (string $probe) => ['user' => $probe])->middleware(['api', 'actor', 'auth']);
+        Route::group(['accounts' => ['patient']], fn () => Route::get('/api/v1/_bound/{probe}', fn (string $probe) => ['user' => $probe])->middleware(['api', 'actor', 'auth']));
 
         $this->getJson('/api/v1/_bound/x')->assertStatus(401);
-        $this->actingAs(new GenericUser(['id' => self::USER]))->getJson('/api/v1/_bound/x')->assertExactJson(['user' => self::USER]);
+        $this->actingAs(new GenericUser(['id' => self::USER, 'kind' => 'patient']))->getJson('/api/v1/_bound/x')->assertExactJson(['user' => self::USER]);
     }
 
     public function test_a_successful_request_commits(): void

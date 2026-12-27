@@ -5,6 +5,7 @@ namespace App\Modules\Accounts;
 use App\Modules\Shared\ApiError;
 use App\Modules\Shared\PhoneNumber;
 use Closure;
+use Illuminate\Support\Str;
 
 /** A phone (channel sms) or an email address (channel email), as people type it. */
 final class Contact
@@ -31,6 +32,12 @@ final class Contact
         } catch (ApiError) {
             return $contact;
         }
+    }
+
+    /** Enough for the owner to recognise it. */
+    public static function mask(string $channel, string $contact): string
+    {
+        return $channel === 'sms' ? Str::mask($contact, '*', 6, 5) : $contact[0].'***'.strrchr($contact, '@');
     }
 
     /** @return list<mixed> */

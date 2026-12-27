@@ -20,9 +20,9 @@ class AccountsSchemaTest extends TestCase
     /** Exact, so that a later grant must be stated here too. */
     public function test_the_application_has_exactly_these_rights(): void
     {
-        $tables = "('users', 'patients', 'personal_access_tokens', 'verification_codes', 'known_devices')";
+        $tables = "('users', 'patients', 'personal_access_tokens', 'verification_codes', 'known_devices', 'platform_roles', 'staff_invitations', 'two_factor_secrets', 'two_factor_recovery_codes')";
         $whole = $this->owner()->select("select table_name || ' ' || privilege_type as p from information_schema.role_table_grants where grantee in ('medova_app', 'PUBLIC') and table_schema = 'app' and table_name in $tables order by 1");
-        $this->assertSame(['known_devices SELECT', 'patients SELECT', 'personal_access_tokens DELETE', 'personal_access_tokens INSERT', 'personal_access_tokens SELECT', 'users SELECT'], array_column($whole, 'p'));
+        $this->assertSame(['known_devices SELECT', 'patients SELECT', 'personal_access_tokens DELETE', 'personal_access_tokens INSERT', 'personal_access_tokens SELECT', 'platform_roles SELECT', 'two_factor_recovery_codes DELETE', 'two_factor_recovery_codes SELECT', 'two_factor_secrets SELECT', 'users SELECT'], array_column($whole, 'p'));
 
         // Rights given on single columns only.
         $columns = $this->owner()->select(<<<SQL
@@ -35,7 +35,10 @@ class AccountsSchemaTest extends TestCase
             'known_devices INSERT' => 'user_id,device_hash',
             'known_devices UPDATE' => 'last_seen_at',
             'patients INSERT' => 'user_id,file_number,first_name,father_name,family_name,birth_date,sex',
-            'personal_access_tokens UPDATE' => 'last_used_at',
+            'personal_access_tokens UPDATE' => 'last_used_at,two_factor_passed_at',
+            'two_factor_recovery_codes INSERT' => 'user_id,code_hash',
+            'two_factor_secrets INSERT' => 'user_id,pending_secret',
+            'two_factor_secrets UPDATE' => 'secret,pending_secret,last_used_step',
             'users INSERT' => 'id,kind,username,phone,phone_verified_at,email,email_verified_at,password',
             'users UPDATE' => 'phone,phone_verified_at,email,email_verified_at,password',
         ], array_column($columns, 'columns', 'p'));
@@ -57,7 +60,26 @@ class AccountsSchemaTest extends TestCase
             'plain password' => [['password' => 'long enough secret']],
             'bcrypt password' => [['password' => '$2y$12$abcdefghijklmnopqrstuv']],
             'patient without password' => [['password' => null]],
+            'staff with a password and no verified contact' => [['kind' => 'staff', 'username' => null, 'phone_verified_at' => null]],
         ];
+    }
+
+    public function test_the_database_refuses_a_patient_file_for_staff(): void
+    {
+        $this->addUser(['kind' => 'staff', 'username' => null]);
+
+        $this->assertThrows(
+            fn () => Actor::run(self::ID, null, fn () => DB::table('patients')->insert(['user_id' => self::ID, 'file_number' => 'MDV-1234567897', 'first_name' => 'اسم', 'father_name' => 'اسم', 'family_name' => 'اسم', 'birth_date' => '1990-01-01', 'sex' => 'male'])),
+            fn (QueryException $e) => $e->getCode() === '23503',
+        );
+    }
+
+    public function test_the_database_refuses_a_platform_role_or_invitation_for_a_patient(): void
+    {
+        $this->addUser();
+
+        $this->assertThrows(fn () => $this->owner()->table('platform_roles')->insert(['user_id' => self::ID, 'role' => 'support']), fn (QueryException $e) => $e->getCode() === '23503');
+        $this->assertThrows(fn () => $this->owner()->table('staff_invitations')->insert(['user_id' => self::ID, 'token_hash' => str_repeat('a', 64), 'expires_at' => now()]), fn (QueryException $e) => $e->getCode() === '23503');
     }
 
     #[DataProvider('badNames')]

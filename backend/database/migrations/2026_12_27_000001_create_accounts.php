@@ -9,7 +9,8 @@ return new class extends Migration
     {
         DB::unprepared(<<<'SQL'
             -- No row security: login must find an account before anyone is the actor. Only the Accounts module
-            -- queries this table. Staff have no username, and no password until they accept their invitation.
+            -- queries this table. A person who is both patient and staff has two accounts, which may share a phone and
+            -- an email but nothing else. Staff have no username, and no password until they accept their invitation.
             create table app.users (
                 id uuid primary key,
                 kind text not null check (kind in ('patient', 'staff')),
@@ -20,14 +21,18 @@ return new class extends Migration
                 email_verified_at timestamptz,
                 password text check (password like '$argon2id$%'),
                 created_at timestamptz not null default now(),
-                check (kind = 'staff' or (username is not null and password is not null and (phone_verified_at is not null or email_verified_at is not null))),
-                check (email is not null or email_verified_at is null)
+                check (kind = 'staff' or (username is not null and password is not null)),
+                check (password is null or phone_verified_at is not null or email_verified_at is not null),
+                check (email is not null or email_verified_at is null),
+                unique (id, kind) -- For the foreign keys of tables that belong to one kind only.
             );
 
             -- Registration.php knows these three by name. An unverified contact never blocks anyone.
             create unique index users_username on app.users (username);
-            create unique index users_verified_phone on app.users (phone) where phone_verified_at is not null;
-            create unique index users_verified_email on app.users (lower(email)) where email_verified_at is not null;
+            create unique index users_verified_phone on app.users (kind, phone) where phone_verified_at is not null;
+            create unique index users_verified_email on app.users (kind, lower(email)) where email_verified_at is not null;
+            -- An invited person is one row, however often they are invited.
+            create unique index users_invited_phone on app.users (phone) where kind = 'staff' and password is null;
 
             grant select on app.users to medova_app;
             grant insert (id, kind, username, phone, phone_verified_at, email, email_verified_at, password) on app.users to medova_app;
@@ -36,14 +41,16 @@ return new class extends Migration
             -- 50 letters, with up to three marks each and single separators, need less than 250 characters.
             create table app.patients (
                 id uuid primary key default uuidv7(),
-                user_id uuid unique references app.users (id),
+                user_id uuid unique,
+                user_kind text not null generated always as ('patient') stored,
                 file_number text not null unique check (file_number ~ '^MDV-[0-9]{10}$'),
                 first_name text not null check (char_length(first_name) between 2 and 250 and first_name !~ '^[[:space:]\u00A0]*$'),
                 father_name text not null check (char_length(father_name) between 2 and 250 and father_name !~ '^[[:space:]\u00A0]*$'),
                 family_name text not null check (char_length(family_name) between 2 and 250 and family_name !~ '^[[:space:]\u00A0]*$'),
                 birth_date date not null,
                 sex text not null check (sex in ('male', 'female')),
-                created_at timestamptz not null default now()
+                created_at timestamptz not null default now(),
+                foreign key (user_id, user_kind) references app.users (id, kind)
             );
 
             alter table app.patients enable row level security;
@@ -90,7 +97,6 @@ return new class extends Migration
                 expires_at timestamptz not null,
                 check ((attempts = 5) = (payload is null))
             );
-            create index verification_codes_destination on app.verification_codes (destination_hash);
             create index verification_codes_expiry on app.verification_codes (expires_at);
 
             alter table app.verification_codes enable row level security;
@@ -104,7 +110,7 @@ return new class extends Migration
                 as $$
                     insert into app.verification_codes (purpose, destination_hash, code_hash, payload, expires_at)
                     values (p_purpose, p_destination_hash, p_code_hash, p_payload,
-                        now() + case p_purpose when 'invitation' then interval '48 hours' else interval '10 minutes' end)
+                        now() + interval '10 minutes')
                     returning id
                 $$;
 
@@ -115,15 +121,6 @@ return new class extends Migration
                     update app.verification_codes set code_hash = p_code_hash, payload = p_payload
                     where id = p_id and purpose = p_purpose and destination_hash = p_destination_hash and attempts < 5 and expires_at > now()
                     returning true
-                $$;
-
-            -- Older ones only, so that two sent at the same moment cannot remove each other.
-            create or replace function app.replace_earlier_invitations(p_id uuid) returns void
-                language sql security definer set search_path = pg_catalog, app, pg_temp
-                as $$
-                    delete from app.verification_codes earlier using app.verification_codes new
-                    where new.id = p_id and new.purpose = 'invitation' and earlier.purpose = 'invitation'
-                        and earlier.destination_hash = new.destination_hash and earlier.id < new.id
                 $$;
 
             -- Counts a try and returns what is needed to check it, or nothing when no try is left. The caller must
@@ -149,10 +146,10 @@ return new class extends Migration
                 $$;
 
             revoke execute on function app.issue_verification_code(text, text, text, text), app.fulfil_verification_code(uuid, text, text, text, text),
-                app.replace_earlier_invitations(uuid), app.try_verification_code(uuid, text),
+                app.try_verification_code(uuid, text),
                 app.remove_verification_code(uuid), app.purge_verification_codes() from public;
             grant execute on function app.issue_verification_code(text, text, text, text), app.fulfil_verification_code(uuid, text, text, text, text),
-                app.replace_earlier_invitations(uuid), app.try_verification_code(uuid, text),
+                app.try_verification_code(uuid, text),
                 app.remove_verification_code(uuid), app.purge_verification_codes() to medova_app;
             SQL);
     }
@@ -161,7 +158,7 @@ return new class extends Migration
     {
         DB::unprepared(<<<'SQL'
             drop function app.issue_verification_code(text, text, text, text), app.fulfil_verification_code(uuid, text, text, text, text),
-                app.replace_earlier_invitations(uuid), app.try_verification_code(uuid, text),
+                app.try_verification_code(uuid, text),
                 app.remove_verification_code(uuid), app.purge_verification_codes();
             drop table app.verification_codes, app.personal_access_tokens, app.patients, app.users;
             SQL);

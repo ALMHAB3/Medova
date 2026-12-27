@@ -12,25 +12,29 @@ use function Illuminate\Support\defer;
 /** A new password for whoever holds a verified phone or email of the account. */
 final class Recovery
 {
-    public const PURPOSE = 'recovery';
-
     public function __construct(private readonly VerificationCodes $codes) {}
 
     /** Returns the challenge id. The same for every login: whether it exists is looked up later, by the job. */
-    public function start(string $login): string
+    public function start(string $kind, string $login): string
     {
         [$channel, $to] = Contact::fromLogin($login);
-        $challengeId = $this->codes->reserve(self::PURPOSE, $channel, $to);
-        SendRecoveryCode::dispatch($challengeId, $channel, $to);
+        $challengeId = $this->codes->reserve(self::purpose($kind), $channel, $to);
+        SendRecoveryCode::dispatch($challengeId, $kind, $channel, $to);
 
         return $challengeId;
     }
 
+    /** One of its own for each kind of account, so that neither uses up the sends of the other. */
+    public static function purpose(string $kind): string
+    {
+        return "{$kind}_recovery";
+    }
+
     /** Ends every session and gives none: the login that follows is a normal one. */
-    public function complete(string $challengeId, string $code, string $password): void
+    public function complete(string $kind, string $challengeId, string $code, string $password): void
     {
         try {
-            $payload = $this->codes->consume($challengeId, self::PURPOSE, $code, fn (array $payload) => $this->refuseGuessable($payload['user_id'], $password));
+            $payload = $this->codes->consume($challengeId, self::purpose($kind), $code, fn (array $payload) => $this->refuseGuessable($payload['user_id'], $password));
 
             $this->setPassword($payload, Hash::make($password));
         } catch (InvalidCode $e) {

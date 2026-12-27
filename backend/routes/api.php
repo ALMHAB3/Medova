@@ -1,10 +1,13 @@
 <?php
 
 use App\Modules\Accounts\ContactController;
+use App\Modules\Accounts\InvitationController;
 use App\Modules\Accounts\ProfileController;
 use App\Modules\Accounts\RecoveryController;
 use App\Modules\Accounts\RegistrationController;
 use App\Modules\Accounts\SessionController;
+use App\Modules\Accounts\TwoFactorController;
+use App\Modules\Platform\PlatformStaffController;
 use App\Modules\Shared\Http\LimitPublicRequests;
 use Illuminate\Support\Facades\Route;
 
@@ -18,17 +21,45 @@ Route::withoutMiddleware('signed-in')->group(function () {
         Route::post('/auth/login', [SessionController::class, 'login']);
         Route::post('/auth/recover', [RecoveryController::class, 'start']);
         Route::post('/auth/recover/complete', [RecoveryController::class, 'complete']);
+        Route::post('/auth/invitation/accept', [InvitationController::class, 'accept']);
     });
 });
 
-// These need a login too, but call Actor::run themselves: verification codes refuse to be inside a transaction.
-Route::withoutMiddleware('actor')->group(function () {
-    Route::post('/me/contacts', [ContactController::class, 'start']);
-    Route::post('/me/contacts/verify', [ContactController::class, 'confirm']);
+// A patient and staff have separate accounts, even if they are one person. Each group says whose tokens it takes.
+// Common to both is only what is about the account itself, all of it under /auth.
+Route::group(['accounts' => ['patient', 'staff']], function () {
+    Route::post('/auth/logout', [SessionController::class, 'logout'])->withoutMiddleware('two-factor');
+    Route::get('/auth/sessions', [SessionController::class, 'index']);
+    Route::delete('/auth/sessions/{id}', [SessionController::class, 'destroy'])->whereUuid('id');
+    Route::post('/auth/password', [SessionController::class, 'changePassword']);
+
+    // These call Actor::run themselves: messages are never sent inside a transaction.
+    Route::withoutMiddleware('actor')->group(function () {
+        Route::post('/auth/contacts', [ContactController::class, 'start']);
+        Route::post('/auth/contacts/verify', [ContactController::class, 'confirm']);
+    });
 });
 
-Route::post('/auth/logout', [SessionController::class, 'logout']);
-Route::get('/auth/sessions', [SessionController::class, 'index']);
-Route::delete('/auth/sessions/{id}', [SessionController::class, 'destroy'])->whereUuid('id');
-Route::post('/auth/password', [SessionController::class, 'changePassword']);
-Route::get('/me', [ProfileController::class, 'show']);
+Route::group(['accounts' => ['patient']], function () {
+    Route::get('/me', [ProfileController::class, 'show']);
+});
+
+Route::group(['accounts' => ['staff']], function () {
+    Route::withoutMiddleware('two-factor')->group(function () {
+        Route::post('/auth/two-factor/setup', [TwoFactorController::class, 'setUp']);
+        Route::post('/auth/two-factor/confirm', [TwoFactorController::class, 'confirm']);
+        Route::post('/auth/two-factor/verify', [TwoFactorController::class, 'verify']);
+    });
+
+    Route::prefix('/admin')->middleware('platform-role:administrator')->whereUuid('user')->group(function () {
+        Route::get('/platform-staff', [PlatformStaffController::class, 'index']);
+        Route::delete('/platform-staff/{user}/roles/{role}', [PlatformStaffController::class, 'removeRole']);
+        Route::post('/platform-staff/{user}/two-factor/reset', [PlatformStaffController::class, 'resetTwoFactor']);
+
+        // As above.
+        Route::withoutMiddleware('actor')->group(function () {
+            Route::post('/platform-staff', [PlatformStaffController::class, 'store']);
+            Route::post('/platform-staff/{user}/invitation', [PlatformStaffController::class, 'invite']);
+        });
+    });
+});

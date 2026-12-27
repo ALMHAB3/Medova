@@ -8,16 +8,17 @@ use Illuminate\Http\Response;
 
 final class SessionController
 {
-    /** @return array{token: string} */
+    /** @return array<string, string> */
     public function login(Request $request): array
     {
         $data = $request->validate([
+            'app' => User::KIND_RULES,
             'login' => ['bail', 'required', 'string', 'max:254'],
             'password' => ['bail', 'required', 'string', 'max:128'],
             'device_id' => ['bail', 'required', 'string', 'uuid'],
         ]);
 
-        return ['token' => Login::attempt($data['login'], $data['password'], $data['device_id'])];
+        return Login::attempt($data['app'], $data['login'], $data['password'], $data['device_id']);
     }
 
     /** @return array{sessions: list<array<string, mixed>>} */

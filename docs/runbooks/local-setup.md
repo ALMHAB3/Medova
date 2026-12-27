@@ -19,6 +19,16 @@ Both `.env` files are ignored by Git. Never commit them, and use fake data only:
 
 Notices and recovery codes are sent by a queue worker, so keep one running in a second terminal: `php artisan queue:work`. Locally every message goes to `backend/storage/app/private/dev-codes.log`.
 
+## First administrator
+
+Staff are invited by someone, so the first administrator is made on the server, in production too:
+
+```sh
+php artisan medova:create-administrator
+```
+
+It asks for everything at the terminal, shows no password, and works only while there is no administrator. The phone counts as verified because you vouch for it, so type your own. Then log in with `app: staff` and set up two-factor at once: until that is done, the password alone is enough.
+
 ## Checks
 
 From `backend/`, the same checks CI runs:

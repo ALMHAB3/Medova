@@ -1,5 +1,9 @@
 <?php
 
+use App\Modules\Accounts\Http\RequireAccount;
+use App\Modules\Accounts\Http\RequireTwoFactor;
+use App\Modules\Platform\CreateAdministratorCommand;
+use App\Modules\Platform\RequirePlatformRole;
 use App\Modules\Shared\ApiError;
 use App\Modules\Shared\Http\AssignRequestId;
 use App\Modules\Shared\Http\BindActor;
@@ -20,16 +24,20 @@ return Application::configure(basePath: dirname(__DIR__))
         commands: __DIR__.'/../routes/console.php',
         apiPrefix: 'api/v1',
     )
+    ->withCommands([CreateAdministratorCommand::class])
     ->withMiddleware(function (Middleware $middleware): void {
         // First the id, so that a refused request has one too.
         $middleware->prepend([AssignRequestId::class, RejectMalformedInput::class]);
 
         // After login, and before route bindings, which already read the database.
-        $middleware->alias(['actor' => BindActor::class]);
-        $middleware->prependToPriorityList(before: SubstituteBindings::class, prepend: BindActor::class);
+        $middleware->alias(['actor' => BindActor::class, 'two-factor' => RequireTwoFactor::class, 'platform-role' => RequirePlatformRole::class]);
+        foreach ([RequireAccount::class, RequireTwoFactor::class, BindActor::class] as $class) {
+            $middleware->prependToPriorityList(before: SubstituteBindings::class, prepend: $class);
+        }
 
-        // Deny by default: a route in routes/api.php is public only if it removes this group.
-        $middleware->group('signed-in', ['auth:sanctum', 'actor']);
+        // Deny by default: a route in routes/api.php is public only if it removes this group, is closed to everyone
+        // unless it names the kinds of account it is for, and wants two-factor from staff unless it removes that.
+        $middleware->group('signed-in', ['auth:sanctum', RequireAccount::class, 'two-factor', 'actor']);
         $middleware->api(append: ['signed-in']);
 
         // Spaces belong to a password. Laravel spares the fields named password, but not these.

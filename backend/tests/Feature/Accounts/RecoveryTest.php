@@ -64,14 +64,15 @@ class RecoveryTest extends TestCase
     #[TestWith(['test_user'])]
     #[TestWith(['!'])]
     #[TestWith(['0920000009'])]
-    public function test_recovery_by_unverified_email_or_unknown_login_answers_202_and_sends_nothing(string $login): void
+    #[TestWith(['0920000009', 'staff'])]
+    public function test_recovery_by_unverified_email_or_unknown_login_answers_202_and_sends_nothing(string $login, string $app = 'patient'): void
     {
         $this->patient();
         $this->invitedStaff();
-        $known = $this->as(null)->postJson('/api/v1/auth/recover', ['login' => '0910000001'])->assertStatus(202);
+        $known = $this->as(null)->postJson('/api/v1/auth/recover', ['app' => 'patient', 'login' => '0910000001'])->assertStatus(202);
         $sent = [$this->sender->codes, $this->takeNotices()];
 
-        $response = $this->as(null)->postJson('/api/v1/auth/recover', ['login' => $login])->assertStatus(202);
+        $response = $this->as(null)->postJson('/api/v1/auth/recover', ['app' => $app, 'login' => $login])->assertStatus(202);
 
         $this->assertSame(array_keys($known->json()), array_keys($response->json()));
         $this->assertSame(strlen($known->getContent()), strlen($response->getContent()));
@@ -80,7 +81,7 @@ class RecoveryTest extends TestCase
         // Nor does a guess tell them apart.
         $this->assertSame(
             $this->completeRecovery($known->json('challenge_id'), $this->wrongCode())->assertStatus(422)->getContent(),
-            $this->completeRecovery($response->json('challenge_id'), $this->wrongCode())->assertStatus(422)->getContent(),
+            $this->completeRecovery($response->json('challenge_id'), $this->wrongCode(), app: $app)->assertStatus(422)->getContent(),
         );
     }
 
@@ -247,7 +248,7 @@ class RecoveryTest extends TestCase
             foreach (range(1, 3) as $i) {
                 $this->recover($login);
             }
-            $this->as(null)->postJson('/api/v1/auth/recover', ['login' => $login])->assertStatus(429);
+            $this->as(null)->postJson('/api/v1/auth/recover', ['app' => 'patient', 'login' => $login])->assertStatus(429);
         }
     }
 
@@ -288,15 +289,15 @@ class RecoveryTest extends TestCase
         }
     }
 
-    /** Recovery proves a contact only. It gives no token, so the login, and later its second factor, is still to come. */
+    /** Recovery proves a contact only. It gives no token, so the login and its second factor are still to come. */
     public function test_staff_recovery_gives_no_session(): void
     {
         $this->invitedStaff(['password' => Hash::make(self::PASSWORD)]);
 
-        $this->completeRecovery($this->recover('0920000009'))->assertNoContent();
+        $this->completeRecovery($this->recover('0920000009', 'staff'), app: 'staff')->assertNoContent();
 
         $this->assertSame(0, $this->owner()->table('personal_access_tokens')->count());
-        $this->login(['login' => '0920000009', 'password' => self::NEW_PASSWORD])->assertOk();
+        $this->login(['app' => 'staff', 'login' => '0920000009', 'password' => self::NEW_PASSWORD])->assertOk();
     }
 
     private function invitedStaff(array $change = []): void

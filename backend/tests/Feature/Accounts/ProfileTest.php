@@ -2,6 +2,7 @@
 
 namespace Tests\Feature\Accounts;
 
+use App\Modules\Accounts\AccountNotices;
 use App\Modules\Accounts\LogCodeSender;
 use App\Modules\Shared\Http\LimitPublicRequests;
 use Illuminate\Support\Facades\Auth;
@@ -51,11 +52,11 @@ class ProfileTest extends TestCase
     public function test_last_use_is_kept_when_the_request_fails(): void
     {
         $token = $this->patient();
-        Route::middleware('api')->get('/api/v1/_fails', fn () => abort(404));
+        Route::group(['accounts' => ['patient']], fn () => Route::middleware('api')->get('/api/v1/_fails', fn () => abort(409)));
         $lastUse = fn () => $this->owner()->table('personal_access_tokens')->value('last_used_at');
         $this->assertNull($lastUse());
 
-        $this->withToken($token)->getJson('/api/v1/_fails')->assertStatus(404);
+        $this->withToken($token)->getJson('/api/v1/_fails')->assertStatus(409);
 
         $this->assertEqualsWithDelta(time(), strtotime($lastUse()), 30);
     }
@@ -72,17 +73,20 @@ class ProfileTest extends TestCase
                 $public[] = $route->uri();
                 $this->assertSame($route->uri() !== 'api/v1/health', in_array(LimitPublicRequests::class, $middleware), $route->uri());
             } elseif ($actor === false || $login > $actor) {
-                $withoutActor[] = $route->uri();
+                $withoutActor[] = $route->methods()[0].' '.$route->uri();
             }
         }
 
         sort($public);
         $this->assertSame([
-            'api/v1/auth/login', 'api/v1/auth/recover', 'api/v1/auth/recover/complete',
+            'api/v1/auth/invitation/accept', 'api/v1/auth/login', 'api/v1/auth/recover', 'api/v1/auth/recover/complete',
             'api/v1/auth/register', 'api/v1/auth/register/verify', 'api/v1/health',
         ], $public);
-        // These need a login, but start the actor's transaction themselves, because codes refuse to be inside one.
-        $this->assertSame(['api/v1/me/contacts', 'api/v1/me/contacts/verify'], $withoutActor);
+        // These need a login, but start the actor's transaction themselves, because messages are never sent inside one.
+        $this->assertSame([
+            'POST api/v1/auth/contacts', 'POST api/v1/auth/contacts/verify',
+            'POST api/v1/admin/platform-staff', 'POST api/v1/admin/platform-staff/{user}/invitation',
+        ], $withoutActor);
     }
 
     public function test_the_development_sender_writes_to_its_own_file_and_not_in_production(): void
@@ -92,8 +96,10 @@ class ProfileTest extends TestCase
         try {
             (new LogCodeSender($file))->send('sms', '+218910000001', '123456');
             $this->assertStringContainsString('sms +218910000001 code 123456', file_get_contents($file));
-            (new LogCodeSender($file))->notice('sms', '+218910000001', 'new_device');
-            $this->assertStringContainsString('notice new_device: '.trans('notices.new_device'), file_get_contents($file));
+            (new LogCodeSender($file))->notice('sms', '+218910000001', 'new_device', 'staff');
+            $this->assertStringContainsString('notice new_device: '.AccountNotices::text('new_device', 'staff'), file_get_contents($file));
+            (new LogCodeSender($file))->invitation('+218910000001', 'TOKEN');
+            $this->assertStringContainsString('sms +218910000001 invitation TOKEN', file_get_contents($file));
             $this->assertSame('0600', substr(sprintf('%o', fileperms($file)), -4));
         } finally {
             unlink($file);

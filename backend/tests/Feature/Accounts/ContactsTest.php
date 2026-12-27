@@ -89,7 +89,7 @@ class ContactsTest extends TestCase
         $challenge = $this->addContact($token, 'email', 'new@example.com')->json('challenge_id');
 
         $this->confirmContact($other, $challenge)->assertStatus(422)->assertJsonPath('error.code', 'invalid_code');
-        $this->as(null)->postJson('/api/v1/me/contacts/verify', ['challenge_id' => $challenge, 'code' => $this->sender->lastCode()])->assertStatus(401);
+        $this->as(null)->postJson('/api/v1/auth/contacts/verify', ['challenge_id' => $challenge, 'code' => $this->sender->lastCode()])->assertStatus(401);
 
         $this->confirmContact($token, $challenge)->assertNoContent();
         $this->assertSame(['new@example.com', 'test@example.com'], $this->owner()->table('users')->orderBy('phone')->pluck('email')->all());
@@ -179,7 +179,7 @@ class ContactsTest extends TestCase
     #[DataProvider('invalid')]
     public function test_invalid_contact_is_refused(string $channel, mixed $to, string $field): void
     {
-        $response = $this->as($this->patient())->postJson('/api/v1/me/contacts', ['channel' => $channel, 'to' => $to, 'password' => self::PASSWORD]);
+        $response = $this->as($this->patient())->postJson('/api/v1/auth/contacts', ['channel' => $channel, 'to' => $to, 'password' => self::PASSWORD]);
 
         $response->assertStatus(422)->assertJsonPath('error.code', 'validation_failed');
         $this->assertSame([$field], array_keys($response->json('error.fields')));

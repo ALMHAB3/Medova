@@ -17,9 +17,14 @@ final class Delivery
         $this->try($channel, fn () => $this->sender->send($channel, $to, $code));
     }
 
-    public function notice(string $channel, string $to, string $notice): void
+    public function notice(string $channel, string $to, string $notice, string $account): void
     {
-        $this->try($channel, fn () => $this->sender->notice($channel, $to, $notice));
+        $this->try($channel, fn () => $this->sender->notice($channel, $to, $notice, $account));
+    }
+
+    public function invitation(string $phone, string $token): void
+    {
+        $this->try('sms', fn () => $this->sender->invitation($phone, $token));
     }
 
     private function try(string $channel, Closure $send): void
@@ -30,7 +35,7 @@ final class Delivery
             // Only the class, and not attached: a provider's message may repeat the phone and the code.
             Log::error('Message not delivered', ['channel' => $channel, 'cause' => $e::class]);
 
-            throw new ApiError('delivery_failed', 'تعذر إرسال الرمز الآن. حاول مرة أخرى بعد قليل.', 503);
+            throw new ApiError('delivery_failed', 'تعذر إرسال الرسالة الآن. حاول مرة أخرى بعد قليل.', 503);
         }
     }
 }
