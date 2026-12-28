@@ -152,6 +152,8 @@ medova exec -T -u postgres db /opt/medova-backup/backup.sh
 (cd backend && php artisan audit:verify)
 ```
 
+(إن كانت للمجدول نسخة منفصلة فاكتب مجلدها بدل `backend`: فيها وحدها مفتاح السجل.)
+
 - نجح: لا شيء عليك.
 - قال `has file …, which the database does not know`: في النسخة المنفصلة ملفات أحدث من القاعدة. **هي الدليل الوحيد على ما حدث بعد ذلك الوقت.** انقل كل ملف رقمه من ذلك الرقم فما فوق، مع ملف `.manifest.json` المرافق له، من مجلد `AUDIT_ARCHIVE_PATH` إلى مجلد آخر آمن. لا تحذفها. ثم أعد الأمر.
 - قال `is not in the archive` أو `is missing`: الاستعادة أعادت القاعدة ولم تُعد مجلد السجل. أعد المجلد من نسخته، فإن ضاع كله فاتبع `docs/runbooks/local-setup.md` في قسم "Audit copy and alerts".

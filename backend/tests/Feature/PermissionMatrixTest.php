@@ -42,6 +42,10 @@ class PermissionMatrixTest extends TestCase
      *   404  refused, with the same answer as if it did not exist
      *   422  refused with a reason: a manager cannot leave before another one is appointed
      *
+     * guest زائر · patient المريض · other-patient مريض آخر · doctor طبيب معه موافقة المريض · doctor-no-consent طبيب دون موافقة ·
+     * doctor-elsewhere طبيب في مؤسسة أخرى · reception الاستقبال · manager مدير المؤسسة · laboratory المختبر · pharmacist الصيدلي ·
+     * administrator مدير المنصة · support الدعم · finance المالية · before-two-factor موظف لم يكمل التحقق بخطوتين
+     *
      * All the people of an institution are in the same one, but for doctor-elsewhere. "doctor" has the consent of "patient". The last
      * one has the right password and would otherwise be allowed the most: an administrator, and a doctor there with the consent.
      */

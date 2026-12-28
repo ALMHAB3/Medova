@@ -1,6 +1,6 @@
 # Foundation (Server) Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development to implement this plan task-by-task (one implementer and one reviewer per task). Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development to implement this plan task-by-task (one implementer and one reviewer per task). Steps use checkbox (`- [ ]`) syntax for tracking. The boxes were never ticked: tasks 1 to 12 are built, and what is still missing is in `docs/foundation-status-ar.md`.
 
 ## ملخص لصاحب المشروع
 
