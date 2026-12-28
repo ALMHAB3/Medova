@@ -1,6 +1,6 @@
 # Local setup
 
-You need Docker with Compose, PHP 8.3 with `pdo_pgsql`, `redis`, `sodium` and `zlib`, and Composer 2.
+You need Docker with Compose, PHP 8.3 with `intl`, `pcntl` (for the tests), `pdo_pgsql`, `redis`, `sodium` and `zlib`, and Composer 2.
 
 ## First time
 
@@ -48,15 +48,17 @@ vendor/bin/pint --test
 php artisan test
 ```
 
-All tests take about two minutes. While you work, run the part that you change, one part at a time, because they share the database `medova_test`:
+All tests take about three minutes. While you work, run the part that you change, one part at a time, because they share the database `medova_test`:
 
 ```sh
 php artisan test --testsuite=Accounts
 php artisan test --testsuite=Organizations    # with Platform
 php artisan test --testsuite=Records
-php artisan test --testsuite=General          # everything else, also the rules for the whole catalog
+php artisan test --testsuite=General          # everything else, also the rules for the whole catalog and who may do what
 php artisan test --testsuite=Unit
 ```
+
+A new route, or a new kind of person, must be added to the table in `tests/Feature/PermissionMatrixTest.php`; that test alone takes about half a minute.
 
 `php artisan test --parallel` does not work here: every process would need its own database, and only the superuser can make one with the right roles.
 
@@ -115,6 +117,10 @@ The image has pgBackRest since then: `docker compose build db` renews an older o
 ```sh
 docker compose exec -T -u postgres db psql -d medova -c 'grant execute on function pg_ls_archive_statusdir() to medova_owner'
 ```
+
+## If something bad happens
+
+What to do about a stolen account, a lost phone or a break-in is in [incident.md](incident.md) (Arabic).
 
 ## Start again from empty
 
