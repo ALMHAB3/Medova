@@ -16,7 +16,7 @@ add .env MEDOVA_AUDIT_PASSWORD "$(openssl rand -hex 24)"
 password=$(sed -n 's/^MEDOVA_AUDIT_PASSWORD=//p' .env)
 add backend/.env DB_AUDIT_PASSWORD "$password"
 add backend/.env AUDIT_ARCHIVE_KEY "base64:$(openssl rand -base64 32)"
-add backend/.env AUDIT_ARCHIVE_PATH "$HOME/.local/share/medova/audit-archive"
+add backend/.env AUDIT_ARCHIVE_PATH "$HOME/.local/share/medova/audit-archive-$(pwd -P | sha256sum | cut -c1-8)"
 
 # Through standard input, so that the password is in no list of processes.
 {

@@ -29,12 +29,13 @@ sed -e "s|^POSTGRES_PASSWORD=.*|POSTGRES_PASSWORD=$postgres|" \
     -e "s|^BACKUP_CIPHER_KEY=.*|BACKUP_CIPHER_KEY=$backup_key|" \
     .env.example > .env
 
+# The archive belongs to one database, so each clone has its own.
 sed -e "s|^APP_KEY=.*|APP_KEY=base64:$key|" \
     -e "s|^DB_PASSWORD=.*|DB_PASSWORD=$app|" \
     -e "s|^DB_OWNER_PASSWORD=.*|DB_OWNER_PASSWORD=$owner|" \
     -e "s|^DB_AUDIT_PASSWORD=.*|DB_AUDIT_PASSWORD=$audit|" \
     -e "s|^AUDIT_ARCHIVE_KEY=.*|AUDIT_ARCHIVE_KEY=base64:$archive_key|" \
-    -e "s|^AUDIT_ARCHIVE_PATH=.*|AUDIT_ARCHIVE_PATH=$HOME/.local/share/medova/audit-archive|" \
+    -e "s|^AUDIT_ARCHIVE_PATH=.*|AUDIT_ARCHIVE_PATH=$HOME/.local/share/medova/audit-archive-$(pwd -P | sha256sum | cut -c1-8)|" \
     -e "s|^REDIS_PASSWORD=.*|REDIS_PASSWORD=$redis|" \
     backend/.env.example > backend/.env
 

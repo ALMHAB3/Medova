@@ -58,7 +58,7 @@ php artisan test --testsuite=General          # everything else, also the rules 
 php artisan test --testsuite=Unit
 ```
 
-A new route, or a new kind of person, must be added to the table in `tests/Feature/PermissionMatrixTest.php`; that test alone takes about half a minute.
+A new route, or a new kind of person, must be added to the table in `tests/Feature/PermissionMatrixTest.php`; that test alone takes about half a minute. `tests/Feature/IncidentPageTest.php` runs the SQL of [incident.md](incident.md) from the page itself.
 
 `php artisan test --parallel` does not work here: every process would need its own database, and only the superuser can make one with the right roles.
 
@@ -124,10 +124,12 @@ What to do about a stolen account, a lost phone or a break-in is in [incident.md
 
 ## Start again from empty
 
-This deletes the local databases. The roles and passwords are created only when the volume is empty, so do this after changing `.env` or `infra/postgres/`.
+This deletes the local databases, and moves the copy of their audit away: the new database does not know it, and `audit:export` would refuse. The roles and passwords are created only when the volume is empty, so do this after changing `.env` or `infra/postgres/`.
 
 ```sh
 docker compose down --volumes
+archive=$(sed -n 's/^AUDIT_ARCHIVE_PATH=//p' backend/.env)
+[ ! -d "$archive" ] || mv "$archive" "$archive-old-$(date +%Y%m%d-%H%M%S)"
 docker compose up -d --wait --build
 cd backend && php artisan migrate
 ```
