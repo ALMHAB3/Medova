@@ -13,6 +13,7 @@ use App\Modules\Organizations\OwnOrganizationController;
 use App\Modules\Organizations\StaffController;
 use App\Modules\Organizations\StaffMembership;
 use App\Modules\Platform\PlatformStaffController;
+use App\Modules\Platform\SecurityAlertController;
 use App\Modules\Records\AccessLogController;
 use App\Modules\Records\DoctorAllergyController;
 use App\Modules\Records\DoctorConsentController;
@@ -106,9 +107,13 @@ Route::group(['accounts' => ['staff']], function () {
         });
     });
 
-    Route::prefix('/admin')->middleware('platform-role:administrator')->whereUuid(['user', 'organization', 'membership'])->group(function () {
+    Route::prefix('/admin')->middleware('platform-role:administrator')->whereUuid(['user', 'organization', 'membership', 'alert'])->group(function () {
         Route::get('/platform-staff', [PlatformStaffController::class, 'index']);
         Route::delete('/platform-staff/{user}/roles/{role}', [PlatformStaffController::class, 'removeRole']);
+
+        // What audit:flag has found. The alert says who and how many, and nothing about the patients.
+        Route::get('/security-alerts', [SecurityAlertController::class, 'index']);
+        Route::post('/security-alerts/{alert}/seen', [SecurityAlertController::class, 'seen']);
 
         Route::post('/organizations', [OrganizationController::class, 'store']);
         Route::get('/organizations/{organization}/staff', [OrganizationController::class, 'staff']);

@@ -61,7 +61,17 @@ final class AccountNotices
         } catch (TooManyRequestsHttpException|ApiError) {
             return; // The owner has had enough of these to know, or the queue is down as well.
         }
+        self::dispatch($user, $what, $organization);
+    }
 
+    /** For a command, outside any transaction, that limits its notices itself. A queue that is down is an error, so that it can try again. */
+    public static function now(User $user, string $what): void
+    {
+        self::dispatch($user, $what, null);
+    }
+
+    private static function dispatch(User $user, string $what, ?string $organization): void
+    {
         foreach (['sms', 'email'] as $channel) {
             $column = User::contactColumn($channel);
 

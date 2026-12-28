@@ -9,6 +9,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?run infra/dev-env.sh first}
       MEDOVA_OWNER_PASSWORD: ${MEDOVA_OWNER_PASSWORD:?run infra/dev-env.sh first}
       MEDOVA_APP_PASSWORD: ${MEDOVA_APP_PASSWORD:?run infra/dev-env.sh first}
+      MEDOVA_AUDIT_PASSWORD: ${MEDOVA_AUDIT_PASSWORD:?run infra/add-audit-role.sh first}
     ports:
       - "127.0.0.1:54329:5432"
     volumes:

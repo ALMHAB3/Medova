@@ -12,7 +12,7 @@ class NoticesTest extends TestCase
     {
         $texts = require lang_path('ar/notices.php');
 
-        $kinds = ['account_exists', 'new_device', 'password_changed', 'password_recovered', 'phone_confirmed', 'phone_changed', 'email_confirmed', 'email_changed', 'two_factor_changed', 'two_factor_reset', 'two_factor_failures', 'recovery_code_used', 'platform_role_granted', 'manager_appointed', 'manager_role_ended', 'staff_added', 'staff_role_ended', 'administrator_restored'];
+        $kinds = ['account_exists', 'new_device', 'password_changed', 'password_recovered', 'phone_confirmed', 'phone_changed', 'email_confirmed', 'email_changed', 'two_factor_changed', 'two_factor_reset', 'two_factor_failures', 'recovery_code_used', 'platform_role_granted', 'manager_appointed', 'manager_role_ended', 'staff_added', 'staff_role_ended', 'security_alert', 'administrator_restored'];
         $this->assertSame($kinds, array_keys($texts));
         foreach ($kinds as $kind) {
             $text = AccountNotices::text($kind, 'staff', 'مؤسسة الاختبار');

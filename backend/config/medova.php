@@ -5,6 +5,15 @@ return [
         'minimum_age' => 16,
     ],
 
+    'audit' => [
+        // The owner's number: whoever opens the records of more patients than this in any 60 minutes raises an alert.
+        'patients_per_hour' => 30,
+        'refusals_per_hour' => 10, // This many refused tries at records in any 60 minutes raise one.
+        'batch' => 5000, // Entries in one transaction, and in one file of the archive.
+        'archive_key' => env('AUDIT_ARCHIVE_KEY'),
+        'previous_archive_keys' => array_filter(explode(',', (string) env('AUDIT_ARCHIVE_PREVIOUS_KEYS', ''))), // To read older files.
+    ],
+
     'page_size' => 50, // Of the lists that come in pages.
 
     // What belongs to an account or destination, and the password failures of a client, are counted apart for patients and

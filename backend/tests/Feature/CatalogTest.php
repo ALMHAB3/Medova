@@ -295,10 +295,12 @@ class CatalogTest extends TestCase
             'institution_contracts_finance' => 'has_platform_role(',
             'commission_rates_finance' => 'has_platform_role(',
             'staff_memberships_finance' => 'has_platform_role(',
+            'security_alerts_administrator' => 'has_platform_role(', // An institution does not learn that it is watched.
             'audit_logs_insert' => 'true', // Insert only, and the stamp trigger writes who and where.
         ];
         // Ids without a foreign key, because the entry must outlive whatever it describes.
-        $unbound = ['audit_logs.actor_user_id', 'audit_logs.organization_id', 'audit_logs.patient_id', 'audit_logs.subject_id', 'audit_logs.request_id'];
+        $unbound = ['audit_logs.actor_user_id', 'audit_logs.organization_id', 'audit_logs.patient_id', 'audit_logs.subject_id', 'audit_logs.request_id',
+            'audit_progress.entry_id', 'audit_progress.planned_entry_id', 'security_alerts.actor_user_id'];
         $faults = [];
         $tables = $this->institutionTables();
         $list = '{'.implode(',', $tables).'}';

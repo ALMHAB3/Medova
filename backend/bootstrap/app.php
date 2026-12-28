@@ -7,6 +7,9 @@ use App\Modules\Platform\CreateAdministratorCommand;
 use App\Modules\Platform\RequirePlatformRole;
 use App\Modules\Platform\RestoreAdministratorCommand;
 use App\Modules\Shared\ApiError;
+use App\Modules\Shared\Console\ExportAuditCommand;
+use App\Modules\Shared\Console\FlagUnusualAccessCommand;
+use App\Modules\Shared\Console\VerifyAuditCommand;
 use App\Modules\Shared\Http\AssignRequestId;
 use App\Modules\Shared\Http\BindActor;
 use App\Modules\Shared\Http\ErrorResponse;
@@ -27,7 +30,7 @@ return Application::configure(basePath: dirname(__DIR__))
         commands: __DIR__.'/../routes/console.php',
         apiPrefix: 'api/v1',
     )
-    ->withCommands([CreateAdministratorCommand::class, RestoreAdministratorCommand::class])
+    ->withCommands([CreateAdministratorCommand::class, RestoreAdministratorCommand::class, ExportAuditCommand::class, FlagUnusualAccessCommand::class, VerifyAuditCommand::class])
     ->withMiddleware(function (Middleware $middleware): void {
         // First the id, so that a refused request has one too.
         $middleware->prepend([AssignRequestId::class, ForbidStorage::class, RejectMalformedInput::class]);

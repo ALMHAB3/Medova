@@ -13,7 +13,7 @@ abstract class TestCase extends BaseTestCase
      */
     protected function setUpTraits(): array
     {
-        foreach (['pgsql', 'pgsql_owner'] as $connection) {
+        foreach (['pgsql', 'pgsql_owner', 'pgsql_audit'] as $connection) {
             if (config("database.connections.$connection.database") !== 'medova_test') {
                 throw new RuntimeException('Tests must use medova_test. Run: php artisan config:clear');
             }

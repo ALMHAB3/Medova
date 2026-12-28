@@ -73,6 +73,24 @@ class DatabaseRoleTest extends TestCase
         }
     }
 
+    /** It reads the audit through its functions and nothing else, and the application has none of them. */
+    public function test_the_audit_role_has_only_its_functions(): void
+    {
+        $audit = DB::connection('pgsql_audit');
+        $r = $audit->selectOne('select current_user as name, rolsuper, rolbypassrls, rolcreaterole, rolcreatedb from pg_roles where rolname = current_user');
+        $this->assertSame(['medova_audit', false, false, false, false], array_values((array) $r));
+        $this->assertSame([], $audit->select("select nspname from pg_namespace where has_schema_privilege(current_user, oid, 'CREATE')"));
+        $this->assertSame([], $audit->select('select 1 from pg_auth_members where member = current_user::regrole or roleid = current_user::regrole'));
+        $this->assertSame([], $audit->select("select relname from pg_class where relnamespace = 'app'::regnamespace and relkind in ('r', 'v', 'm', 'p', 'S')
+            and (has_table_privilege(current_user, oid, 'SELECT, INSERT, UPDATE, DELETE, TRUNCATE, REFERENCES, TRIGGER') or has_any_column_privilege(current_user, oid, 'SELECT, INSERT, UPDATE, REFERENCES'))"));
+
+        $functions = $audit->select("select proname, has_function_privilege('medova_app', oid, 'EXECUTE') as application from pg_proc where pronamespace = 'app'::regnamespace and has_function_privilege(current_user, oid, 'EXECUTE') order by 1");
+        $this->assertSame(['administrators_to_tell', 'administrators_were_told', 'audit_entries', 'audit_export_progress', 'confirm_audit_export', 'flag_unusual_access', 'plan_audit_export'], array_column($functions, 'proname'));
+        $this->assertSame([], array_filter($functions, fn ($function) => $function->application));
+        // This one is for the others only.
+        $this->assertFalse($audit->scalar("select has_function_privilege('medova_app', 'app.next_audit_entries(xid8, uuid, integer)', 'EXECUTE')"));
+    }
+
     public function test_application_role_cannot_create_large_objects(): void
     {
         foreach (['lo_create(0)', 'lo_creat(-1)', "lo_from_bytea(0, 'x')", "lo_import('/etc/hostname')"] as $call) {

@@ -203,6 +203,11 @@ class IsolationTest extends TestCase
 
                 return $own($organization);
             },
+            'security_alerts' => function (string $organization) use ($own) {
+                $this->owner()->table('security_alerts')->insert($own($organization) + ['kind' => 'many_patients', 'actor_user_id' => Actors::member($organization, 'doctor'), 'window_start' => now(), 'last_at' => now(), 'count' => 31]);
+
+                return $own($organization);
+            },
             // Written by a doctor there, to whom alone the patient gave a consent.
             'allergies' => function (string $organization) use ($own) {
                 [$doctor, $patient] = [Actors::doctor($organization), Actors::patient()];

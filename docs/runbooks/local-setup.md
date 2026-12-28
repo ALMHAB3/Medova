@@ -1,6 +1,6 @@
 # Local setup
 
-You need Docker with Compose, PHP 8.3 with `pdo_pgsql`, `redis` and `sodium`, and Composer 2.
+You need Docker with Compose, PHP 8.3 with `pdo_pgsql`, `redis`, `sodium` and `zlib`, and Composer 2.
 
 ## First time
 
@@ -68,12 +68,37 @@ php artisan test --testsuite=Unit
 | `medova_test` | tests only; wiped on each run |
 | `medova_owner` | owns both databases, runs migrations (connection `pgsql_owner`) |
 | `medova_app` | runs the application (connection `pgsql`); owns nothing, cannot bypass row-level security |
+| `medova_audit` | the commands `audit:*` only (connection `pgsql_audit`); reads no table, and has functions that `medova_app` does not have |
 
 `php artisan migrate` and the other migration commands use `pgsql_owner` by themselves. `medova_app` gets no access by default, so each migration must grant exactly what its table or function needs. Seeders always run as `medova_app`.
 
-In production, give the running application only `DB_PASSWORD`; its role, `medova_app`, is fixed in the code. Set `DB_OWNER_USERNAME` and `DB_OWNER_PASSWORD` only for the migration step. A missing value makes the connection fail; it never falls back to the other role.
+In production, give the running application only `DB_PASSWORD`; its role, `medova_app`, is fixed in the code. Set `DB_OWNER_USERNAME` and `DB_OWNER_PASSWORD` only for the migration step, and `DB_AUDIT_PASSWORD` and `AUDIT_ARCHIVE_KEY` only for the scheduler, which needs `DB_PASSWORD` too. A missing value makes the connection fail; it never falls back to the other role.
 
 `medova_app` works under time limits (`server_options` in `backend/config/database.php`): 10 seconds for a transaction, a statement and the wait for a lock, 5 seconds for a transaction that does nothing. They hold for requests, queued jobs and commands; a request that meets one gets a 503 `unavailable`, and nothing of it is saved. `medova_owner` has none, so migrations are not cut off. A pooler between the application and PostgreSQL must pass these settings on.
+
+## Audit copy and alerts
+
+The scheduler runs these. Locally run them by hand, or keep `php artisan schedule:work` open.
+
+| Command | When | What it does |
+|---|---|---|
+| `php artisan audit:export` | every 15 minutes | copies new audit entries into encrypted files in `AUDIT_ARCHIVE_PATH` |
+| `php artisan audit:flag` | every 5 minutes | raises an alert for more than 30 patients' records, or 10 refused tries, by one person in an hour |
+| `php artisan audit:verify` | every week, and after a restore | checks every file against the chain, the key and the database |
+
+A setup from before the role `medova_audit` gets the role, the passwords, the key and the path with `infra/add-audit-role.sh`, before `php artisan migrate`. It keeps the data, and may run again.
+
+**The key.** `AUDIT_ARCHIVE_KEY` is 32 random bytes (`echo "base64:$(openssl rand -base64 32)"`), and never `APP_KEY`. Whoever loses it loses every copy, so keep it off the server as well. To change it, put the old one into `AUDIT_ARCHIVE_PREVIOUS_KEYS`; each file says which key it needs.
+
+**If a command fails**, the log says `Audit not exported` or `Audit archive not verified` with the file, and nothing is lost: the next run goes on from the same place. Look closer at these:
+
+- *"is not in the archive"*: `AUDIT_ARCHIVE_PATH` is wrong or its disk is missing. If the archive is really lost, the database still has every entry: with an empty directory, run as `medova_owner` `delete from app.audit_progress where task = 'export'`, and the next export begins again with the first entry.
+- *"has file …, which the database does not know"*: the database was restored from an older backup. The later files hold entries that it has lost. **Move them to a safe place, never delete them**, and the export goes on from the last file that both have.
+- *"the position in the audit is ahead of this database"*: the database was loaded from a dump into a new server, where transactions are counted from the beginning. Restore a physical backup instead.
+- *"does not have the same entries as the database"* or *"was changed"*: someone changed the audit or the archive. Copy both before anything else.
+- The age in `select * from app.audit_ages()` grows although the runs succeed: a transaction has been open for that long, also in another database of the same server. Find it with `select pid, datname, usename, xact_start from pg_stat_activity where backend_xid is not null order by xact_start`.
+
+**Not done:** the archive is a directory on the same server. Whoever takes over the server can delete it. A copy elsewhere that cannot be changed needs real hosting. Also open: how long the audit and its copies are kept.
 
 ## Start again from empty
 

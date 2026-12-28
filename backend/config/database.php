@@ -57,6 +57,30 @@ return [
             ],
         ],
 
+        // The commands audit:export, audit:flag and audit:verify only (AuditDatabase). medova_audit may call the functions that read
+        // the audit, which medova_app may not, so that whoever takes over a request does not reach them.
+        'pgsql_audit' => [
+            'driver' => 'pgsql',
+            'host' => env('DB_HOST', '127.0.0.1'),
+            'port' => env('DB_PORT', '5432'),
+            'database' => env('DB_DATABASE', 'medova'),
+            'username' => 'medova_audit',
+            'password' => env('DB_AUDIT_PASSWORD'),
+            'charset' => 'utf8',
+            'prefix' => '',
+            'prefix_indexes' => true,
+            'search_path' => 'app',
+            'timezone' => 'UTC',
+            'sslmode' => env('DB_SSLMODE', 'prefer'),
+            // The same limits: the work is done in batches, and no transaction stays open while a file is written.
+            'server_options' => [
+                'lock_timeout' => '10s',
+                'statement_timeout' => '10s',
+                'idle_in_transaction_session_timeout' => '5s',
+                'transaction_timeout' => '10s',
+            ],
+        ],
+
         // Migrations only. AppServiceProvider makes it the default of the migration commands.
         'pgsql_owner' => [
             'driver' => 'pgsql',

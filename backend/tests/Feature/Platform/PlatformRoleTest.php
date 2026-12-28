@@ -37,12 +37,12 @@ class PlatformRoleTest extends TestCase
         foreach (Route::getRoutes() as $route) {
             if (in_array('platform-role:administrator', $route->gatherMiddleware(), true)) {
                 $routes++;
-                $uri = '/'.str_replace(['{user}', '{organization}', '{membership}', '{role}'], [$id, $id, $id, 'support'], $route->uri());
+                $uri = '/'.str_replace(['{user}', '{organization}', '{membership}', '{alert}', '{role}'], [$id, $id, $id, $id, 'support'], $route->uri());
                 $this->as($token)->json($route->methods()[0], $uri, ['phone' => '0920000009', 'role' => 'administrator'])->assertStatus(404)->assertJsonPath('error.code', 'not_found');
             }
         }
 
-        $this->assertSame(16, $routes);
+        $this->assertSame(18, $routes);
         $this->assertSame(1, $this->owner()->table('users')->count());
         $this->assertSame(array_fill(0, $routes, ['denied', 'platform_administration_refused', $id, null]), $this->audit('platform%'));
     }

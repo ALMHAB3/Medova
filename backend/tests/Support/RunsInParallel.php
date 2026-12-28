@@ -91,6 +91,7 @@ trait RunsInParallel
     {
         DB::purge('pgsql');
         DB::purge('pgsql_owner');
+        DB::purge('pgsql_audit');
         Redis::purge('default');
     }
 }
