@@ -20,11 +20,13 @@ use App\Modules\Records\DoctorConsentController;
 use App\Modules\Records\PatientAllergyController;
 use App\Modules\Records\PatientConsentController;
 use App\Modules\Shared\Http\LimitPublicRequests;
+use App\Modules\Shared\Http\ReadinessController;
 use Illuminate\Support\Facades\Route;
 
 // Every route needs a login and runs as its user (bootstrap/app.php), except those in this group.
 Route::withoutMiddleware('signed-in')->group(function () {
     Route::get('/health', fn () => ['status' => 'ok']);
+    Route::get('/ready', ReadinessController::class); // For the server itself only.
 
     Route::middleware(LimitPublicRequests::class)->group(function () {
         Route::post('/auth/register', [RegistrationController::class, 'register']);

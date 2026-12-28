@@ -71,7 +71,8 @@ class ProfileTest extends TestCase
 
             if ($login === false) {
                 $public[] = $route->uri();
-                $this->assertSame($route->uri() !== 'api/v1/health', in_array(LimitPublicRequests::class, $middleware), $route->uri());
+                // These two read nothing that a client sends, and the second answers the server itself only (ReadinessTest).
+                $this->assertSame(! in_array($route->uri(), ['api/v1/health', 'api/v1/ready'], true), in_array(LimitPublicRequests::class, $middleware), $route->uri());
             } elseif ($actor === false || $login > $actor) {
                 $withoutActor[] = $route->methods()[0].' '.$route->uri();
             }
@@ -80,7 +81,7 @@ class ProfileTest extends TestCase
         sort($public);
         $this->assertSame([
             'api/v1/auth/invitation/accept', 'api/v1/auth/login', 'api/v1/auth/recover', 'api/v1/auth/recover/complete',
-            'api/v1/auth/register', 'api/v1/auth/register/verify', 'api/v1/health',
+            'api/v1/auth/register', 'api/v1/auth/register/verify', 'api/v1/health', 'api/v1/ready',
         ], $public);
         // These need a login, but start the actor's transaction themselves, because messages are never sent inside one.
         $this->assertSame([
