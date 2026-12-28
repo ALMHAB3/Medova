@@ -77,11 +77,12 @@ final class Actors
         return self::staff('pharmacist', $organization);
     }
 
-    public static function patient(): SignedIn
+    /** @param  array<string, string>  $change  of the names */
+    public static function patient(array $change = []): SignedIn
     {
         $id = self::user('patient', ['username' => 'patient_'.++self::$people]);
         // Only the person can make this row, so not the owner either.
-        Actor::run($id, null, fn () => DB::table('patients')->insert(['user_id' => $id, 'file_number' => FileNumber::generate(), 'first_name' => 'تجربة', 'father_name' => 'الاختبار', 'family_name' => 'المثال', 'birth_date' => '1990-05-31', 'sex' => 'female']));
+        Actor::run($id, null, fn () => DB::table('patients')->insert($change + ['user_id' => $id, 'file_number' => FileNumber::generate(), 'first_name' => 'تجربة', 'father_name' => 'الاختبار', 'family_name' => 'المثال', 'birth_date' => '1990-05-31', 'sex' => 'female']));
 
         return self::session($id);
     }
