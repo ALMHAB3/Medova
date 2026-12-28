@@ -21,6 +21,16 @@ class CatalogTest extends TestCase
         'audit_logs', // Insert only.
     ];
 
+    /** All functions that name a medical table. */
+    private const MEDICAL_FUNCTIONS = [
+        'allergies_of(uuid)' => 'asks first',
+        'add_allergy(uuid,text,text,text)' => 'asks first',
+        'withdraw_allergy(uuid,uuid)' => 'asks first',
+        'stamp_allergy()' => 'without asking', // Triggers, for a row that one of the above has written.
+        'settle_allergies()' => 'without asking',
+        'may_open_record(uuid,text)' => 'without asking', // Names the part, not the table.
+    ];
+
     public function test_every_table_forces_row_security_unless_it_is_listed_here(): void
     {
         $open = $this->owner()->select(<<<'SQL'
@@ -108,6 +118,10 @@ class CatalogTest extends TestCase
     {
         $this->assertSame(['allergies'], $this->medicalTables());
         $this->assertSame([], $this->medicalFaults());
+
+        foreach (array_keys(self::MEDICAL_FUNCTIONS) as $name) {
+            $this->assertNotNull($this->owner()->scalar('select to_regprocedure(?)', [$name]), $name);
+        }
     }
 
     /** @param  list<string>  $faults */
@@ -156,11 +170,20 @@ class CatalogTest extends TestCase
             'column with another name' => [$table('bad', 'patient uuid not null references app.patients (id)', 'app.record_row(patient, \'allergies\')'), ['bad.bad_record: not the rule', 'bad: no patient_id that names a patient']],
             'patient who may be missing' => [$table('bad', 'patient_id uuid references app.patients (id)', "app.record_row(patient_id, 'allergies')"), ['bad: no patient_id that names a patient']],
             'patient without a foreign key' => [$table('bad', 'patient_id uuid not null', "app.record_row(patient_id, 'allergies')"), ['bad: no patient_id that names a patient']],
-            'function that does not ask' => [$function($all, 'begin return query select * from app.allergies where patient_id = p_patient_id; end'), ['bad(): does not ask first']],
-            'function that asks too late' => [$function($all, "begin return query select * from app.allergies; perform app.require_record(p_patient_id, 'allergies'); end"), ['bad(): does not ask first']],
-            'function that asks in a comment' => [$function($all, "begin -- perform app.require_record(p_patient_id, 'allergies');\n return query select * from app.allergies; end"), ['bad(): does not ask first']],
-            'function with another kind of answer' => [$function('returns bigint language sql security definer', 'select count(*) from allergies'), ['bad(): does not ask first']],
+            'function that does not ask' => [$function($all, 'begin return query select * from app.allergies where patient_id = p_patient_id; end'), ['bad(uuid): does not ask first']],
+            'function that asks too late' => [$function($all, "begin return query select * from app.allergies; perform app.require_record(p_patient_id, 'allergies'); end"), ['bad(uuid): does not ask first']],
+            'function that asks in a comment' => [$function($all, "begin -- perform app.require_record(p_patient_id, 'allergies');\n return query select * from app.allergies; end"), ['bad(uuid): does not ask first']],
+            'function with another kind of answer' => [$function('returns bigint language sql security definer', 'select count(*) from allergies'), ['bad(uuid): does not ask first']],
             'function that calls such a function' => [$function('returns bigint language sql security definer', 'select count(*) from app.allergies_of(p_patient_id)'), []], // That one asks.
+            'function that calls a reader without a grant' => ["create function app.hidden() returns bigint language sql security definer set search_path = pg_catalog, app, pg_temp as 'select count(*) from app.allergies';
+                ".$function('returns bigint language sql security definer', 'select app.hidden()'), ['hidden(): does not ask first']],
+            'function with a query in a text' => [$function('returns bigint language plpgsql security definer', "declare n bigint; begin execute 'select count(*) from allergies' into n; return n; end"),
+                ['bad(uuid): puts a query together, so nobody can tell which tables it reads', 'bad(uuid): does not ask first']],
+            'function with a query in pieces' => [$function('returns bigint language plpgsql security definer', "declare n bigint; begin execute 'select count(*) from aller' || 'gies' into n; return n; end"),
+                ['bad(uuid): puts a query together, so nobody can tell which tables it reads']],
+            'function that reads while it declares' => [$function('returns bigint language plpgsql security definer', "declare n bigint := (select count(*) from app.allergies); begin perform app.require_record(p_patient_id, 'allergies'); return n; end"), ['bad(uuid): does not ask first']],
+            'function that asks but is new' => [$function($all, "begin perform app.require_record(p_patient_id, 'allergies'); return query select * from app.allergies; end"), ['bad(uuid): not on the list']],
+            'another function of a listed name' => ["create function app.stamp_allergy(p_id uuid) returns bigint language sql as 'select count(*) from app.allergies'", ['stamp_allergy(uuid): does not ask first']],
         ];
     }
 
@@ -212,16 +235,24 @@ class CatalogTest extends TestCase
             }
         }
 
-        // Whatever the application may call and that names such a table, whatever it returns.
-        $names = '/\b('.implode('|', $tables).')\b/';
-        $first = '/\bbegin\s+perform app\.require_record\(p_patient_id, \'\w+\'\);/';
-        foreach ($this->owner()->select("select proname, prosrc, pg_get_functiondef(oid) as definition from pg_proc
-            where pronamespace = 'app'::regnamespace and prokind in ('f', 'p') and has_function_privilege('medova_app', oid, 'execute') order by 1") as $function) {
-            $body = preg_replace(["/'(?:[^']|'')*'/", '/--.*$/m'], ["''", ''], $function->definition);
-            $asks = preg_match($first, $function->prosrc) === 1 && preg_match('/\bbegin\b/', $function->prosrc, $begin, PREG_OFFSET_CAPTURE) === 1
-                && preg_match($first, $function->prosrc, $asked, PREG_OFFSET_CAPTURE) === 1 && $begin[0][1] === $asked[0][1];
-            if (preg_match($names, $body) === 1 && ! $asks) {
-                $faults[] = "$function->proname(): does not ask first";
+        // Every function that names such a table, also one that only another function may call, and also inside a text.
+        $names = '/\b('.implode('|', $tables).')\b/i';
+        foreach ($this->owner()->select("select oid::regprocedure::text as name, pg_get_functiondef(oid) as definition from pg_proc
+            where pronamespace = 'app'::regnamespace and prokind in ('f', 'p') order by 1") as $function) {
+            $body = preg_replace('/--.*$/m', '', $function->definition);
+            $may = self::MEDICAL_FUNCTIONS[$function->name] ?? null;
+
+            if (preg_match('/\bexecute\b/i', $body) === 1) {
+                $faults[] = "$function->name: puts a query together, so nobody can tell which tables it reads";
+            }
+            if (preg_match($names, $body) !== 1 || $may === 'without asking') {
+                continue;
+            }
+            // Before anything else, also before what it declares.
+            if (preg_match('/^[^;]*?\bas \$function\$\s*(?:declare\s+[^:=]*?;\s*)?begin\s+perform app\.require_record\(p_patient_id, \'\w+\'\);/is', $body) !== 1) {
+                $faults[] = "$function->name: does not ask first";
+            } elseif ($may === null) {
+                $faults[] = "$function->name: not on the list";
             }
         }
 

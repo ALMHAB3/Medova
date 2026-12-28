@@ -7,6 +7,9 @@ return [
     'allergy_withdrawn' => 'سحب تسجيلًا كتبه في ملفك',
     'no_allergies_stated' => 'سجل أنه لا توجد حساسية معروفة',
 
-    // Told to a patient who withdraws an entry.
-    'withdrawn_by_patient' => 'سُحب التسجيل. يبقى ظاهرًا، مع تاريخ سحبه، لكل طبيب توافق على فتح ملفك، حتى يسألك عنه عند الحاجة.',
+    // Told to a patient who withdraws an entry, by its kind: doctors still see a withdrawn allergy, and not a withdrawn statement.
+    'withdrawn_by_patient' => [
+        'allergy' => 'سُحب التسجيل. يبقى ظاهرًا، مع تاريخ سحبه، لكل طبيب توافق على فتح ملفك، حتى يسألك عنه عند الحاجة.',
+        'none_known' => 'سُحب قولك إنه لا توجد حساسية معروفة، ولن يظهر للأطباء بعد الآن.',
+    ],
 ];

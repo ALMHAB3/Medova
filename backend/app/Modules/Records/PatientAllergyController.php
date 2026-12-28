@@ -35,16 +35,17 @@ final class PatientAllergyController
         return response()->json(['id' => $id], 201);
     }
 
-    /** @return array{message: string} that doctors with a consent still see it */
+    /** @return array{message: string} whether doctors with a consent still see it */
     public function withdraw(string $allergy): array
     {
         $patient = $this->ownToChange();
+        $kind = Allergy::kind($patient, $allergy);
 
         if (Allergy::withdraw($patient, $allergy)) {
             $this->audit(RecordAccess::ALLERGY_WITHDRAWN, $patient);
         }
 
-        return ['message' => __('access.withdrawn_by_patient')];
+        return ['message' => __("access.withdrawn_by_patient.$kind")];
     }
 
     /** The database shows a patient only the own row. */

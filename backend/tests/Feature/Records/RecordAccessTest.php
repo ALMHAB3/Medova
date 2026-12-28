@@ -223,16 +223,19 @@ class RecordAccessTest extends TestCase
 
     /** Whatever happens after the record was opened, the content may have gone out: once and exactly once in the audit. */
     #[DataProvider('endings')]
-    public function test_a_look_is_written_down_however_the_request_ends(int $status, string $action, Closure $handler): void
+    public function test_a_look_is_written_down_however_the_request_ends(int $status, string $action, Closure $handler, bool $both = false): void
     {
         [$doctor, $patient] = $this->patientWithPenicillin();
         $id = $this->patientId($patient);
-        $this->probe(fn () => $handler($id));
+        $second = Actors::patient();
+        $this->consent($doctor, $second);
+        $opened = $both ? [$id, $this->patientId($second)] : [$id];
+        $this->probe(fn () => $handler(...$opened));
 
         $this->as($doctor)->getJson('/api/v1/_probe')->assertStatus($status);
 
-        $this->assertSame([['allowed', $action, $doctor->id, $id]], $this->audit('%allerg%'));
-        $this->assertSame([['allowed', null, $doctor->id, $doctor->organization, $id]], $this->looks());
+        $this->assertSame(array_map(fn (string $id) => ['allowed', $action, $doctor->id, $id], $opened), $this->audit('%allerg%'));
+        $this->assertSame(array_map(fn (string $id) => ['allowed', null, $doctor->id, $doctor->organization, $id], $opened), $this->looks());
     }
 
     /** @return array<string, array{int, string, Closure}> */
@@ -265,7 +268,43 @@ class RecordAccessTest extends TestCase
                     return [$e->getMessage()];
                 }
             }],
+            'expected error after two records' => [422, 'allergies_read', function (string $id, string $second) use ($open, $read) {
+                $substance = $open($id, fn () => $read($id));
+                $open($second, fn () => Allergy::overview($second));
+
+                throw new ApiError('probe', $substance, 422);
+            }, true],
         ];
+    }
+
+    /** The connection of a worker serves many people, one after another. */
+    public function test_nothing_about_an_open_record_stays_on_the_connection(): void
+    {
+        [$doctor, $patient] = $this->patientWithPenicillin();
+        $id = $this->patientId($patient);
+        $left = fn () => array_map(fn (string $name) => DB::scalar('select current_setting(?, true)', [$name]) ?: null, ['app.open_record', 'app.ensured_0']);
+        $process = DB::scalar('select pg_backend_pid()');
+
+        Actor::run($doctor->id, $doctor->organization, function () use ($id, $left) {
+            RecordAccess::open($id, RecordAccess::ALLERGIES_READ, fn () => $this->assertSame(["$id:allergies", null], $left()));
+            $this->assertSame([null, 'yes'], $left());
+        });
+        $this->assertSame([null, null], $left());
+        Actor::run($doctor->id, $doctor->organization, fn () => $this->assertSame([null, null], $left()));
+        // Not even if the database alone had to forget it.
+        Actor::run($doctor->id, $doctor->organization, fn () => DB::select("select app.open_record(?, 'allergies')", [$id]));
+        $this->assertSame([null, null], $left());
+
+        // With the mark of the first one, this look would count as saved.
+        Actor::run($doctor->id, $doctor->organization, function () use ($id) {
+            try {
+                RecordAccess::open($id, RecordAccess::ALLERGIES_READ, fn () => throw new RuntimeException);
+            } catch (RuntimeException) {
+                // The run itself is saved.
+            }
+        });
+        $this->assertSame($process, DB::scalar('select pg_backend_pid()'));
+        $this->assertCount(2, $this->looks());
     }
 
     public function test_content_does_not_go_out_if_the_look_cannot_be_written_after_the_rollback(): void

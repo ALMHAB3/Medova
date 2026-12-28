@@ -79,6 +79,12 @@ class Allergy extends Model
         return self::insert($patientId, 'none_known');
     }
 
+    /** "allergy" or "none_known", or a 404. */
+    public static function kind(string $patientId, string $id): string
+    {
+        return self::of($patientId)->findOrFail($id)->kind;
+    }
+
     /** False if it was withdrawn already. The first answer may have been lost on the way, so that is no error by itself. */
     public static function withdraw(string $patientId, string $id): bool
     {

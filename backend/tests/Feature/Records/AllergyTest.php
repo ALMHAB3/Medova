@@ -192,6 +192,25 @@ class AllergyTest extends TestCase
         $this->assertSame(['doctor', 'doctor', 'patient'], array_column($mine, 'withdrawn_by'));
     }
 
+    /** Other than a withdrawn allergy, a withdrawn "none known" is not shown to doctors, so the patient is not told that it is. */
+    public function test_the_patient_is_told_what_becomes_of_the_kind_that_was_withdrawn(): void
+    {
+        [$doctor, $patient, $url] = $this->opened();
+        $none = $this->as($patient)->postJson(self::MINE.'/none-known')->json('id');
+
+        foreach (['first', 'again'] as $time) {
+            $message = $this->withdraw($patient, $none)->assertOk()->json('message');
+            $this->assertStringNotContainsString('يبقى ظاهرًا', $message, $time);
+            $this->assertStringContainsString('لا توجد حساسية معروفة', $message, $time);
+        }
+        $this->as($doctor)->getJson($url)->assertJsonPath('status', 'not_recorded')->assertJsonPath('withdrawn', []);
+
+        $allergy = $this->add($patient, 'بنسلين')->json('id');
+        foreach (['first', 'again'] as $time) {
+            $this->assertStringContainsString('يبقى ظاهرًا', $this->withdraw($patient, $allergy)->assertOk()->json('message'), $time);
+        }
+    }
+
     public function test_who_states_that_none_is_known_is_in_the_audit(): void
     {
         [$doctor, $patient, $url] = $this->opened();
