@@ -19,12 +19,14 @@ audit=$(openssl rand -hex 24)
 redis=$(openssl rand -hex 24)
 key=$(openssl rand -base64 32)
 archive_key=$(openssl rand -base64 32)
+backup_key=$(openssl rand -hex 32)
 
 sed -e "s|^POSTGRES_PASSWORD=.*|POSTGRES_PASSWORD=$postgres|" \
     -e "s|^MEDOVA_OWNER_PASSWORD=.*|MEDOVA_OWNER_PASSWORD=$owner|" \
     -e "s|^MEDOVA_APP_PASSWORD=.*|MEDOVA_APP_PASSWORD=$app|" \
     -e "s|^MEDOVA_AUDIT_PASSWORD=.*|MEDOVA_AUDIT_PASSWORD=$audit|" \
     -e "s|^REDIS_PASSWORD=.*|REDIS_PASSWORD=$redis|" \
+    -e "s|^BACKUP_CIPHER_KEY=.*|BACKUP_CIPHER_KEY=$backup_key|" \
     .env.example > .env
 
 sed -e "s|^APP_KEY=.*|APP_KEY=base64:$key|" \

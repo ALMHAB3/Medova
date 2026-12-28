@@ -1,0 +1,27 @@
+# The database with continuous archiving and encrypted backups. Always together with compose.yaml:
+#   docker compose -f compose.yaml -f compose.backup.yaml up -d --wait
+# See docs/runbooks/backup-restore.md. Development does not need it.
+services:
+  db:
+    command:
+      - postgres
+      - -c
+      - log_error_verbosity=terse
+      - -c
+      - archive_mode=on
+      - -c
+      - archive_command=pgbackrest --stanza=medova archive-push %p
+      # At most five minutes of changes are only on the disk of the database.
+      - -c
+      - archive_timeout=300
+    environment:
+      PGBACKREST_REPO1_CIPHER_PASS: ${BACKUP_CIPHER_KEY:?see docs/runbooks/backup-restore.md}
+    volumes:
+      - backups:/var/lib/pgbackrest
+      - ./infra/postgres/pgbackrest.conf:/etc/pgbackrest.conf:ro
+      - ./infra/backup:/opt/medova-backup:ro
+    # Time to archive the last changes when it stops.
+    stop_grace_period: 2m
+
+volumes:
+  backups:

@@ -1,0 +1,349 @@
+#!/usr/bin/env bash
+# Loses a database and brings it back, with the same scripts as docs/runbooks/backup-restore.md: once completely, and once to the
+# moment before a mistake. Then breaks things on purpose, to prove that the checks find it. Ends with 0 only if all went as it
+# should. Fake data, in a Compose project of its own; whatever has no label medova.drill=true is never touched.
+# shellcheck disable=SC2016 # What is in single quotes is for another shell, SQL or PHP.
+# Needs Docker, PHP, Composer's packages with the development ones, and curl. Usage: infra/backup/restore-drill.sh
+set -euo pipefail
+umask 077
+root=$(cd "$(dirname "$0")/../.." && pwd)
+cd "$root"
+
+project=medova-drill
+compose=(docker compose --env-file /dev/null -p "$project" --project-directory "$root" -f compose.yaml -f compose.backup.yaml -f infra/backup/compose.drill.yaml)
+# One more file, for a machine that can build the image only through a proxy.
+[[ -z ${MEDOVA_DRILL_COMPOSE:-} ]] || compose+=(-f "$MEDOVA_DRILL_COMPOSE")
+
+say() { printf '\n== %s\n' "$*"; }
+die() {
+    echo "DRILL FAILED: $*" >&2
+    exit 1
+}
+
+# --- What may be destroyed ---------------------------------------------------------------------------------------------------
+
+ours() { # container|volume|network, name
+    local labels=.Labels
+    [[ $1 == container ]] && labels=.Config.Labels
+    [[ $(docker "$1" inspect --format "{{ index $labels \"medova.drill\" }}" "$2" 2>/dev/null) == true ]] ||
+        { echo "REFUSED: the $1 $2 has no label medova.drill=true." >&2; return 1; }
+}
+
+remove() { # container|volume|network, name
+    ours "$1" "$2" || return 1
+    docker "$1" rm -f "$2" >/dev/null
+}
+
+all() { # container|volume|network: ids of everything in the project
+    local quiet=(ls -q)
+    [[ $1 == container ]] && quiet=(ls -aq)
+    docker "$1" "${quiet[@]}" --filter "label=com.docker.compose.project=$project"
+}
+
+clear_away() {
+    local kind id
+    for kind in container volume network; do
+        for id in $(all "$kind"); do remove "$kind" "$id" || return 1; done
+    done
+}
+
+exec 9>"${TMPDIR:-/tmp}/medova-drill.lock"
+flock -n 9 || die "Another drill is at work."
+[[ -f backend/vendor/autoload.php ]] || die "Run composer install in backend first."
+clear_away || die "Something else uses the project name $project." # Left behind by a drill that was killed.
+for name in pgdata redisdata backups; do
+    ! docker volume inspect "${project}_$name" >/dev/null 2>&1 || die "The volume ${project}_$name is not from a drill."
+done
+
+work=$(mktemp -d)
+server='' stranger=''
+finish() {
+    local result=$?
+    trap - EXIT
+    [[ -z $server ]] || kill "$server" 2>/dev/null || true
+    if ((result != 0)); then
+        echo "--- the last lines of the database and of the application" >&2
+        "${compose[@]}" logs --no-log-prefix --tail 25 db >&2 2>/dev/null || true
+        tail -n 25 "$work"/*.log >&2 2>/dev/null || true
+    fi
+    [[ -z $stranger ]] || docker rm "$stranger" >/dev/null
+    clear_away || result=1
+    docker image rm "$project-db" >/dev/null 2>&1 || true
+    rm -rf "$work"
+    exit "$result"
+}
+trap finish EXIT
+trap 'exit 130' INT TERM
+
+# --- Everything random, and nothing from an .env -----------------------------------------------------------------------------
+
+secret() { openssl rand -hex 24; }
+POSTGRES_PASSWORD=$(secret) MEDOVA_OWNER_PASSWORD=$(secret) MEDOVA_APP_PASSWORD=$(secret) MEDOVA_AUDIT_PASSWORD=$(secret)
+REDIS_PASSWORD=$(secret) BACKUP_CIPHER_KEY=$(secret)
+export POSTGRES_PASSWORD MEDOVA_OWNER_PASSWORD MEDOVA_APP_PASSWORD MEDOVA_AUDIT_PASSWORD REDIS_PASSWORD BACKUP_CIPHER_KEY
+APP_KEY=base64:$(openssl rand -base64 32) AUDIT_ARCHIVE_KEY=base64:$(openssl rand -base64 32)
+export APP_KEY AUDIT_ARCHIVE_KEY AUDIT_ARCHIVE_PREVIOUS_KEYS='' AUDIT_ARCHIVE_PATH=$work/audit-archive
+export DB_HOST=127.0.0.1 DB_DATABASE=medova DB_PASSWORD=$MEDOVA_APP_PASSWORD DB_OWNER_USERNAME=medova_owner DB_OWNER_PASSWORD=$MEDOVA_OWNER_PASSWORD DB_AUDIT_PASSWORD=$MEDOVA_AUDIT_PASSWORD
+export REDIS_HOST=127.0.0.1 REDIS_URL='' REDIS_DB=0 REDIS_CACHE_DB=1 CACHE_STORE=redis QUEUE_CONNECTION=redis
+export APP_ENV=local APP_DEBUG=false LOG_CHANNEL=stderr MEDOVA_DRILL=1
+export APP_CONFIG_CACHE=$work/no-config.php # So that a cached configuration of the developer's is not used.
+
+# --- Tools -------------------------------------------------------------------------------------------------------------------
+
+sql() { "${compose[@]}" exec -T -u postgres db psql -qAtX -v ON_ERROR_STOP=1 -d medova; }
+artisan() { php backend/artisan "$@" 2>>"$work/application.log"; }
+data() { php infra/backup/drill-data.php "$@" 2>>"$work/application.log"; }
+backup() { "${compose[@]}" exec -T -u postgres db /opt/medova-backup/backup.sh; }
+restore() { "${compose[@]}" run --rm --no-deps "${@:2}" db /opt/medova-backup/restore.sh "$1"; }
+seconds() { awk "BEGIN { printf \"%.1f\", $(date +%s.%N) - $1 }"; }
+
+ports() { # Docker chooses them anew at every start.
+    DB_PORT=$("${compose[@]}" port db 5432) REDIS_PORT=$("${compose[@]}" port redis 6379)
+    export DB_PORT=${DB_PORT##*:} REDIS_PORT=${REDIS_PORT##*:}
+}
+
+start() { # Until the database takes changes: before that it is still reading the archive.
+    "${compose[@]}" up -d --wait redis db >"$work/start.log" 2>&1 || return 1
+    for _ in {1..300}; do
+        case $(sql <<<'select pg_is_in_recovery()' 2>/dev/null) in f) ports && return ;; esac
+        [[ -n $("${compose[@]}" ps -q --status running db) ]] || return 1
+        sleep 0.2
+    done
+    return 1
+}
+
+archived() { # Everything until now has reached the archive, the last of it in $file.
+    file=$(sql <<<'select pg_walfile_name(pg_current_wal_insert_lsn())')
+    sql <<<'select pg_switch_wal()' >/dev/null
+    for _ in {1..150}; do
+        [[ $(sql <<<"select coalesce(last_archived_wal >= '$file', false) from pg_stat_archiver") == f ]] || return 0
+        sleep 0.2
+    done
+    return 1
+}
+
+fingerprint() { sql <infra/backup/fingerprint.sql; }
+
+check_database() { # the fingerprint that it must have
+    local faults=0 found
+    fingerprint >"$work/found" || return 1
+    if ! diff "$1" "$work/found" >"$work/difference"; then
+        grep '^[<>]' "$work/difference" | head -6
+        faults=1
+    fi
+    # Not only as before, but also right.
+    found=$(sql <<<"select string_agg(relname, ' ' order by relname) from pg_class where relnamespace = 'app'::regnamespace and relkind = 'r' and not (relrowsecurity and relforcerowsecurity)")
+    [[ $found == 'migrations personal_access_tokens' ]] || { echo "row security is not forced: $found"; faults=1; }
+    for found in medova_app medova_owner; do
+        if sql <<<"begin; set local role $found; update app.audit_logs set action = 'forged'; rollback" >/dev/null 2>"$work/refusal"; then
+            echo "$found can change the audit"
+            faults=1
+        elif ! grep -q 'permission denied\|append-only' "$work/refusal"; then
+            head -1 "$work/refusal"
+            faults=1
+        fi
+    done
+    data decrypt || { echo "what the application encrypted cannot be read"; faults=1; }
+    return "$faults"
+}
+
+request() { # path, and more for curl: prints the status, and leaves the answer in $work/answer
+    curl -sS --noproxy '*' -m 20 -o "$work/answer" -w '%{http_code}' -H 'Accept: application/json' "${@:2}" "http://127.0.0.1:$web/api/v1$1"
+}
+
+serve() {
+    [[ -z $server ]] || { kill "$server" 2>/dev/null; wait "$server" 2>/dev/null || true; }
+    web=$(php -r '$s = stream_socket_server("tcp://127.0.0.1:0"); echo substr(strrchr(stream_socket_get_name($s, false), ":"), 1);')
+    (cd backend/public && exec php -S "127.0.0.1:$web" ../vendor/laravel/framework/src/Illuminate/Foundation/resources/server.php) >>"$work/application.log" 2>&1 9>&- &
+    server=$!
+    for _ in {1..50}; do
+        [[ $(request /health 2>/dev/null) == 200 ]] && return
+        sleep 0.1
+    done
+    return 1
+}
+
+check_ready() {
+    [[ $(request /ready) == 200 ]] || { cat "$work/answer"; return 1; }
+}
+
+check_application() { # Starts, is well, and lets someone in with the password from before.
+    serve || { echo "the application does not start"; return 1; }
+    check_ready || return 1
+    local token
+    [[ $(request /auth/login --json "{\"app\":\"patient\",\"login\":\"$patient\",\"password\":\"long enough secret\",\"device_id\":\"01900000-0000-4000-8000-0000000000d1\"}") == 200 ]] || { echo "nobody can log in"; return 1; }
+    token=$(php -r 'echo json_decode(stream_get_contents(STDIN))->token;' <"$work/answer")
+    [[ $(request /me -H "Authorization: Bearer $token") == 200 ]] || { echo "a patient does not see the own account"; return 1; }
+}
+
+faults=0
+must_fail() { # name, what it must say, command
+    local name=$1 words=$2 output
+    if output=$("${@:3}" 2>&1); then
+        die "the drill does not notice: $name"
+    fi
+    grep -q -- "$words" <<<"$output" || { echo "$output" | tail -20 >&2; die "$name: it failed, but not with \"$words\""; }
+    faults=$((faults + 1))
+    echo "found: $name"
+}
+
+# --- A server with data ------------------------------------------------------------------------------------------------------
+
+whole=$(date +%s.%N)
+say "A database with fake people"
+"${compose[@]}" build -q db
+start || die "The database does not start."
+"${compose[@]}" exec -T -u postgres db pgbackrest version
+"${compose[@]}" exec -T -u postgres db pgbackrest --stanza=medova --log-level-console=warn stanza-create
+artisan migrate --force >/dev/null
+patient=$(data create)
+artisan audit:export
+artisan audit:flag
+
+say "Backup"
+begin=$(date +%s.%N)
+backup
+backup_time=$(seconds "$begin")
+serve || die "The application does not start."
+check_ready || die "Not ready before anything has happened."
+
+kept=$(data mark kept)
+artisan audit:export
+fingerprint >"$work/before-mistake"
+moment=$(sql <<<"select to_char(clock_timestamp() at time zone 'utc', 'YYYY-MM-DD HH24:MI:SS.US') || '+00'")
+sleep 1
+data lose "$kept"
+data mark later >/dev/null
+artisan audit:export
+fingerprint >"$work/end"
+archived || die "The changes do not reach the archive."
+
+# --- Everything is lost ------------------------------------------------------------------------------------------------------
+
+say "The server is lost: database, queue and counters"
+for name in db redis; do
+    remove container "$("${compose[@]}" ps -aq "$name")"
+done
+remove volume "${project}_pgdata"
+remove volume "${project}_redisdata"
+begin=$(date +%s.%N)
+restore latest
+start || die "The restored database does not start."
+restore_time=$(seconds "$begin")
+check_database "$work/end" || die "The restored database is not the one that was lost."
+artisan audit:verify || die "The audit does not fit its archive."
+check_application || die "The application does not work with the restored database."
+ready_time=$(seconds "$begin")
+echo "All of it is back, and the application works with an empty Redis."
+
+say "Back to the moment before the mistake: $moment"
+artisan queue:clear redis --force >/dev/null
+"${compose[@]}" stop db 2>/dev/null
+begin=$(date +%s.%N)
+restore "$moment"
+start || die "The database does not start at an earlier moment."
+moment_time=$(seconds "$begin")
+check_database "$work/before-mistake" || die "The database is not as it was before the mistake."
+[[ $(sql <<<"select count(*) from app.users where id = '$kept'") == 1 ]] || die "Who was deleted is not back."
+# The archive of the audit has a file from after that moment. It is the only copy of what happened then.
+must_fail "an audit archive that is ahead of the database" "which the database does not know" artisan audit:verify
+mkdir "$work/audit-from-after"
+mv "$work/audit-archive/0000000003_"* "$work/audit-from-after/"
+artisan audit:verify || die "The audit does not fit its archive."
+check_application || die "The application does not work with the earlier database."
+echo "The deleted person is back, and the later one is not there."
+
+say "A new backup, because the older ones belong to a past that ended otherwise"
+backup | tail -1
+
+# --- Broken on purpose -------------------------------------------------------------------------------------------------------
+
+say "Would anyone notice?"
+in_backups() { "${compose[@]}" exec -T -u postgres -w /var/lib/pgbackrest db bash -euo pipefail -c "$1" bash "${@:2}"; }
+status() { sql <<<'select covers from app.backup_status'; }
+wait_for_archive() { # t|f
+    for _ in {1..400}; do
+        [[ $(sql <<<'select app.wal_archiving()') != "$1" ]] || return 0
+        sleep 0.2
+    done
+    return 1
+}
+other_key() { APP_KEY=base64:$(openssl rand -base64 32) check_database "$work/end"; }
+
+stranger=$(docker create redis:8)
+unlabelled() { remove container "$stranger"; }
+must_fail "a container without the label" "REFUSED" unlabelled
+docker inspect "$stranger" >/dev/null || die "The container without the label is gone."
+docker rm "$stranger" >/dev/null
+stranger=
+
+artisan audit:export # Goes on after the restore.
+data mark last >/dev/null
+artisan audit:export
+artisan audit:verify || die "The audit does not go on after a restore."
+fingerprint >"$work/end"
+archived || die "The changes do not reach the archive."
+last=$(status)
+
+in_backups 'mv archive away'
+sql <<<"select pg_logical_emit_message(true, 'drill', ''), pg_switch_wal()" >/dev/null
+wait_for_archive f || die "The database does not say that its archive fails."
+must_fail "an archive that cannot be reached, in /ready" '"wal_archiving":"failed"' check_ready
+must_fail "an archive that cannot be reached, in the backup" "Changes do not reach the archive" backup
+in_backups 'rm -rf archive; mv away archive'
+wait_for_archive t || die "The archive does not go on by itself."
+
+in_backups 'cp backup/medova/latest/bundle/1 /tmp/good; readlink -f backup/medova/latest/bundle/1 >/tmp/where; printf broken | dd of=backup/medova/latest/bundle/1 bs=1 seek=60000 conv=notrunc status=none'
+must_fail "a damaged backup, in the next backup" "missing or damaged" backup
+in_backups 'cp /tmp/good "$(cat /tmp/where)"; piece=$(ls archive/medova/18-1/*/* | grep zst | tail -2 | head -1); echo "$piece" >/tmp/where; mv "$piece" /tmp/piece'
+must_fail "a missing piece of the archive, in the next backup" "Changes are missing in the archive" backup
+in_backups 'mv /tmp/piece "$(cat /tmp/where)"'
+[[ $(status) == "$last" ]] || die "A backup with a fault counts as a good one."
+backup >/dev/null || die "All is repaired, and still there is no backup."
+[[ $(status) > "$last" ]] || die "The database did not learn of the good backup."
+
+must_fail "a restore over a running database" "is running" restore latest
+fingerprint >"$work/end"
+"${compose[@]}" stop db 2>/dev/null
+must_fail "the wrong key for the backups" "FAILED: nothing was restored" restore latest -e PGBACKREST_REPO1_CIPHER_PASS=wrong
+# The server is stopped, so another container breaks and mends the files.
+repository() { "${compose[@]}" run --rm --no-deps -u postgres -w /var/lib/pgbackrest db bash -euo pipefail -c "$1" 2>/dev/null; }
+repository 'printf broken | dd of=backup/medova/latest/bundle/1 bs=1 seek=60000 conv=notrunc status=none'
+must_fail "a damaged backup, in the restore" "FAILED: nothing was restored" restore latest
+start || die "After a restore that failed, the old data does not work."
+check_database "$work/end" || die "After a restore that failed, the old data is not as it was."
+
+backup >/dev/null 2>&1 || true # A good one, though the damaged one is still there.
+data mark lost >/dev/null
+fingerprint >"$work/end"
+archived || die "The changes do not reach the archive."
+"${compose[@]}" stop db 2>/dev/null
+repository "rm archive/medova/18-1/*/$file-*"
+restore latest >/dev/null 2>&1 || die "Without the end of the archive nothing can be restored."
+start || die "Without the end of the archive the database does not start."
+must_fail "a missing end of the archive, by the rows" "rows users" check_database "$work/end"
+fingerprint >"$work/end"
+check_database "$work/end" || die "The database is not whole."
+
+must_fail "another APP_KEY" "encrypted cannot be read" other_key
+broken() { # name, what it must say, the change, and the way back
+    sql <<<"$3"
+    must_fail "$1" "$2" check_database "$work/end"
+    sql <<<"$4"
+    check_database "$work/end" || die "The drill cannot take back: $1"
+}
+broken "row security that is not forced" "not forced: consents" 'alter table app.consents no force row level security' 'alter table app.consents force row level security'
+broken "a trigger that is off" "append_only: D" 'alter table app.audit_logs disable trigger user' 'alter table app.audit_logs enable trigger user'
+broken "a right too many" "medova_app can change the audit" 'grant update on app.audit_logs to medova_app; alter table app.audit_logs disable trigger user' 'revoke update on app.audit_logs from medova_app; alter table app.audit_logs enable trigger user'
+sql <<<'delete from app.known_devices'
+must_fail "missing rows" "rows known_devices" check_database "$work/end"
+
+# --- What it was like --------------------------------------------------------------------------------------------------------
+
+say "Drill passed: $faults faults were found, as they should be"
+size=$(sql <<<'select pg_size_pretty(sum(pg_database_size(oid))) from pg_database')
+echo "Databases: $size, all of them. A small one with fake data: a real one takes longer."
+echo "Backup with all checks: $backup_time s"
+echo "Everything lost, until the database takes changes: $restore_time s; until the application was checked: $ready_time s"
+echo "Back to an earlier moment: $moment_time s"
+echo "The whole drill: $(seconds "$whole") s"

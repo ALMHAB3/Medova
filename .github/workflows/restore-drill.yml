@@ -1,0 +1,39 @@
+name: Restore drill
+
+on:
+  push:
+    paths:
+      - infra/**
+      - compose*.yaml
+      - backend/database/migrations/**
+      - backend/app/Modules/Shared/**
+      - .github/workflows/restore-drill.yml
+  # Every Monday, on the default branch only: PostgreSQL and pgBackRest get new versions without a change here.
+  schedule:
+    - cron: "23 3 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  drill:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      COMPOSER_NO_INTERACTION: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
+        with:
+          php-version: "8.3"
+          extensions: intl, pcntl, pdo_pgsql, redis, sodium
+          coverage: none
+
+      - run: shellcheck --severity=warning infra/*.sh infra/backup/*.sh
+      - run: composer install --prefer-dist --no-progress
+        working-directory: backend
+      - run: infra/backup/restore-drill.sh

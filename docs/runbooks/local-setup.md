@@ -104,6 +104,14 @@ A setup from before the role `medova_audit` gets the role, the passwords, the ke
 
 **Not done:** the archive is a directory on the same server. Whoever takes over the server can delete it. A copy elsewhere that cannot be changed needs real hosting. Also open: how long the audit and its copies are kept.
 
+## Backups
+
+Locally there are none, so `curl http://127.0.0.1:8000/api/v1/ready` says 503 with `wal_archiving` and `last_backup_age_seconds` failed: that is right. Backups, restoring and what `/ready` means are in [backup-restore.md](backup-restore.md) (Arabic).
+
+`infra/backup/restore-drill.sh` proves that a lost database comes back. It makes a server of its own, needs about two minutes, and leaves `medova-foundation` alone. Run it after a change in `infra/` or the migrations; GitHub does too. If your machine builds images only through a proxy, name a Compose file with your build settings in `MEDOVA_DRILL_COMPOSE`.
+
+The image has pgBackRest since then: `docker compose build db` renews an older one, and no data is lost.
+
 ## Start again from empty
 
 This deletes the local databases. The roles and passwords are created only when the volume is empty, so do this after changing `.env` or `infra/postgres/`.

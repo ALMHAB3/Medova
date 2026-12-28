@@ -1,0 +1,20 @@
+# What restore-drill.sh makes. It destroys only what has this label.
+services:
+  db:
+    labels: { medova.drill: "true" }
+    ports: !override ["127.0.0.1::5432"]
+  redis:
+    labels: { medova.drill: "true" }
+    ports: !override ["127.0.0.1::6379"]
+
+volumes:
+  pgdata:
+    labels: { medova.drill: "true" }
+  redisdata:
+    labels: { medova.drill: "true" }
+  backups:
+    labels: { medova.drill: "true" }
+
+networks:
+  default:
+    labels: { medova.drill: "true" }

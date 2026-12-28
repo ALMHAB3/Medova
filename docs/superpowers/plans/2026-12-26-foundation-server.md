@@ -80,10 +80,10 @@ backend/
   tests/Feature/<Module>/, tests/Unit/, tests/Support/Actors.php
 infra/
   postgres/     Dockerfile, init/01-roles.sql, pgbackrest.conf
-  backup/       backup.sh, restore-drill.sh
+  backup/       backup.sh, restore.sh, restore-drill.sh
 docs/runbooks/  local-setup.md, backup-restore.md, incident.md
-compose.yaml
-.github/workflows/ci.yml
+compose.yaml, compose.backup.yaml
+.github/workflows/ci.yml, restore-drill.yml
 ```
 
 Each module holds its own controllers, requests, models and services. Modules call each other through the classes named in the Interfaces blocks only.
@@ -403,13 +403,28 @@ Also: `test_no_public_route_creates_an_organization`; `test_support_and_finance_
 
 ### Task 11: Backup, restore drill and health
 
-**Files:** Create `infra/postgres/pgbackrest.conf`, `infra/backup/{backup.sh,restore-drill.sh}`, `Shared/Http/ReadinessController.php`, `docs/runbooks/backup-restore.md`. Test: `tests/Feature/ReadinessTest.php`; the drill script is its own test.
+**Files:** Create `infra/postgres/pgbackrest.conf`, `compose.backup.yaml`, `infra/backup/{backup.sh,restore.sh,restore-drill.sh,compose.drill.yaml,drill-data.php,fingerprint.sql}`, `Shared/Http/ReadinessController.php`, migration `create_backup_status`, `.github/workflows/restore-drill.yml`, `docs/runbooks/backup-restore.md`. Test: `tests/Feature/ReadinessTest.php`; the drill script is its own test.
 
-**Interfaces — Produces:** encrypted full backup daily and WAL archiving with `archive_timeout = 300`; `GET /api/v1/ready`, reachable from localhost only, reporting `database`, `redis`, `queue_age_seconds`, `last_backup_age_seconds`, `last_audit_export_age_seconds`, `last_audit_flag_age_seconds` (both from `app.audit_ages()`; null is `failed`), each `ok|failed`; HTTP 503 if any failed.
+**Interfaces — Produces:**
+- `docker compose -f compose.yaml -f compose.backup.yaml`: the database with WAL archiving (`archive_timeout = 300`) into an encrypted repository in its own volume, with `BACKUP_CIPHER_KEY`. `compose.yaml` alone, for development, archives nothing.
+- `infra/backup/backup.sh` once a day: a full backup, then a check of everything in the repository; its exit codes are in the runbook. `infra/backup/restore.sh latest | '<moment with its zone>'`.
+- `GET /api/v1/ready` → `{"status","checks":{"database","wal_archiving","last_backup_age_seconds","last_audit_export_age_seconds","last_audit_flag_age_seconds","redis","queue_age_seconds"}}`, each `ok|failed`, or `unknown` if the database or Redis, from which it is read, does not answer; 503 if any is not `ok`.
+- SQL `app.backup_age()` (null without a backup) and `app.wal_archiving()` for `medova_app`; table `app.backup_status`, one row, written only by `backup.sh` as the superuser.
+
+**Rules:**
+- The application gets no way to the repository and cannot write `backup_status`. The row says until when everything is in a backup, and is written only after every check.
+- `/ready` answers only if `REMOTE_ADDR` is the loopback address and no header shows a proxy (`Forwarded`, `Via`, `X-Forwarded-*`, `X-Real-IP`); otherwise 404. It takes no token: it tells names of checks and nothing else, and a token would be one more secret. It needs no login, session or limit, changes nothing, and gives up on each dependency after two seconds.
+- Limits: backup 26 hours, export 45 minutes, flag 20 minutes (which also shows that the scheduler runs), queue 5 minutes. The queue is measured by the oldest job that a worker could have taken: a job for later counts from its time, one that a dead worker left from when it may be tried again, and one that is waiting for another try not at all. Jobs that failed for good are in the log only.
+- WAL that cannot be archived is kept (no `archive-push-queue-max`): a full disk that stops the database is seen, lost changes are not.
+- `pgbackrest verify` ends with 0 also if it finds a fault, and does not notice a missing WAL file. So `backup.sh` reads its report, and looks for gaps itself.
+- Backups are kept for 14 days by time, not number, so an extra one shortens nothing.
+- After a restore, a new backup at once. After one to an earlier moment, all sessions and consents end first: what was ended since then is back.
+- The archive of the audit is not in the backups: it is what shows that the database was changed. Restored after the database, and never deleted from.
+- The drill touches only what has the label `medova.drill=true`, makes all its secrets, and uses the scripts that the runbook uses. It compares every row, policy, trigger, function, right and role by a fingerprint, and then breaks 15 things, each of which must be found.
 
 - [ ] **Step 1:** Confirm on pgBackRest's own site that the chosen version is maintained and supports PostgreSQL 18, and record the source in the runbook. If not, stop and report; do not switch tools silently.
-- [ ] **Step 2: Write failing tests:** each dependency down → 503 naming only that check; backup older than 26 hours → `failed`; request from another address → 404.
-- [ ] **Step 3: Write `restore-drill.sh`:** back up, insert a marker row, force a WAL switch, destroy a **separate** drill container's data, restore into it, then check the marker, row counts of every table, `FORCE RLS` on every protected table, that `medova_app` still cannot update `audit_logs`, and that `audit:verify` passes on the restored database with a copy of the archive. Print elapsed time; exit non-zero on any mismatch. It must refuse to run against a container not labelled `medova.drill=true`.
+- [ ] **Step 2: Write failing tests:** each dependency down → 503 naming only that check; backup older than 26 hours → `failed`; request from another address or through a proxy → 404; the limits above.
+- [ ] **Step 3: Write `restore-drill.sh`:** back up, mark, delete on purpose, lose the data and Redis of a **separate** drill server, restore to the end and to the moment before the deletion, and check both: the fingerprint, `FORCE RLS` on every protected table, that nobody can update `audit_logs`, `audit:verify` with the archive, decryption with `APP_KEY`, `/health`, `/ready` and a login. Then the faults. Print elapsed time; exit non-zero on any mismatch.
 - [ ] **Step 4:** Implement until the tests and the drill pass. Put the measured restore time in the runbook with the data size, stating that it is a small development database.
 - [ ] **Step 5:** Commit. The off-server copy and the immutable copy need real hosting: list both in the runbook as **not done**.
 
@@ -431,6 +446,10 @@ Also: `test_no_public_route_creates_an_organization`; `test_support_and_finance_
 - A real SMS sender and a real email sender in place of `LogCodeSender`, which refuses to start outside development.
 - The scheduler (`schedule:run` every minute); without it expired registration data is not deleted, the audit is not copied and nobody is warned of unusual access. Only it has `DB_AUDIT_PASSWORD` and `AUDIT_ARCHIVE_KEY`: `config:cache` writes both into `bootstrap/cache/config.php`, so the scheduler and the web server (with the queue workers) each need their own `.env` and their own cached configuration.
 - A copy of the audit archive off the server that cannot be changed, and the archive key kept somewhere else too: without the key the copies cannot be read.
+- `compose.backup.yaml` or the same settings, the daily timer for `backup.sh`, and a monitor on the server that asks `/api/v1/ready` and tells a person (runbook `backup-restore.md`).
+- `BACKUP_CIPHER_KEY` and `APP_KEY` kept somewhere else too: without the first no backup can be read.
+- A copy of the backups off the server that cannot be changed: **not done**. Until then, losing the server loses everything.
+- A restore of a real backup on another server, before launch and then every month, and measured with data of the expected size.
 - A queue worker, restarted on each release; without it no recovery code and no invitation of a manager or other staff is sent.
 - PHP with Argon2id, and `intl`.
 - PHP-FPM, or an equivalent that can end a response before the work after it (`fastcgi_finish_request`); otherwise the time of a wrong recovery code tells whether the account exists.
