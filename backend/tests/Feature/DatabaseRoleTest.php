@@ -110,6 +110,23 @@ class DatabaseRoleTest extends TestCase
         $this->assertSame(['medova', 'medova_test'], array_column($names, 'datname'));
     }
 
+    /** Without a password of its own the audit role must not try that of another. */
+    public function test_a_missing_audit_password_has_no_substitute(): void
+    {
+        [$server, $env, $process] = [$_SERVER, $_ENV, getenv('DB_AUDIT_PASSWORD')];
+        putenv('DB_AUDIT_PASSWORD');
+        unset($_SERVER['DB_AUDIT_PASSWORD'], $_ENV['DB_AUDIT_PASSWORD']);
+
+        try {
+            $connections = (require config_path('database.php'))['connections'];
+            $this->assertSame(['medova_audit', null], [$connections['pgsql_audit']['username'], $connections['pgsql_audit']['password']]);
+            $this->assertNotNull($connections['pgsql']['password']);
+        } finally {
+            [$_SERVER, $_ENV] = [$server, $env];
+            $process === false || putenv("DB_AUDIT_PASSWORD=$process");
+        }
+    }
+
     public function test_no_environment_variable_can_change_the_application_role(): void
     {
         $previous = $_SERVER['DB_USERNAME'] ?? null;

@@ -4,15 +4,18 @@ namespace Tests\Feature\Shared;
 
 use App\Modules\Accounts\AccountNotices;
 use App\Modules\Shared\Actor;
+use Carbon\CarbonImmutable;
 use Illuminate\Database\QueryException;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Redis;
 use Illuminate\Support\Str;
+use Illuminate\Testing\TestResponse;
 use PHPUnit\Framework\Attributes\TestWith;
 use Tests\Support\Actors;
 use Tests\Support\CommitsData;
 use Tests\Support\OpensRecords;
 use Tests\Support\RegistersPatients;
+use Tests\Support\RunsInParallel;
 use Tests\Support\SignedIn;
 use Tests\Support\SignsIn;
 use Tests\Support\WritesAudit;
@@ -20,7 +23,7 @@ use Tests\TestCase;
 
 class UnusualAccessTest extends TestCase
 {
-    use CommitsData, OpensRecords, RegistersPatients, SignsIn, WritesAudit;
+    use CommitsData, OpensRecords, RegistersPatients, RunsInParallel, SignsIn, WritesAudit;
 
     private const URL = '/api/v1/admin/security-alerts';
 
@@ -174,24 +177,179 @@ class UnusualAccessTest extends TestCase
         $this->assertSame([[self::PERSON, 'many_patients', 50], [self::PERSON, 'many_patients', 41]], $this->alerts());
     }
 
+    public function test_the_count_is_the_highest_of_any_hour(): void
+    {
+        $this->opened(self::PERSON, self::patients(1, 45), 8000);
+        $this->opened(self::PERSON, self::patients(46, 50), 5000);
+        $this->flag();
+        $this->opened(self::PERSON, self::patients(51, 80), 4000); // Goes on, with 35.
+        $this->flag();
+
+        $this->assertSame([[self::PERSON, 'many_patients', 50]], $this->alerts());
+        $this->assertEqualsWithDelta(4000, now()->diffInSeconds($this->owner()->table('security_alerts')->value('last_at'), true), 5);
+    }
+
+    public function test_an_alert_that_was_seen_does_not_come_back_with_older_or_newer_entries(): void
+    {
+        $this->opened(self::PERSON, self::patients(1, 31), 10000);
+        $this->flag();
+        $this->markSeen(Actors::administrator(), $this->owner()->table('security_alerts')->value('id'))->assertNoContent();
+
+        $this->opened(self::PERSON, self::patients(32, 32), 20000); // The hour that was seen lies between these two.
+        $this->opened(self::PERSON, self::patients(33, 33), 10);
+        $this->flag();
+
+        $this->assertSame([[self::PERSON, 'many_patients', 31]], $this->alerts());
+    }
+
+    /** Otherwise it could be seen with what the next batch would raise again. */
+    public function test_an_alert_holds_only_what_was_looked_at(): void
+    {
+        $this->opened(self::PERSON, self::patients(1, 40), 60);
+
+        DB::connection('pgsql_audit')->select('select app.flag_unusual_access(30, 10, 35)');
+
+        $this->assertSame([[self::PERSON, 'many_patients', 35]], $this->alerts());
+    }
+
+    public function test_an_alert_keeps_the_institutions_of_earlier_runs(): void
+    {
+        [$a, $b] = [Actors::organization(), Actors::organization()];
+        $this->opened(self::PERSON, self::patients(1, 31), 8000, ['organization_id' => $a, 'organization_name' => 'أ']);
+        $this->opened(self::PERSON, self::patients(1, 31), 6000, ['organization_id' => $b, 'organization_name' => 'ب']);
+        $this->flag();
+        $this->opened(self::PERSON, self::patients(1, 31), 3000, ['organization_id' => $b, 'organization_name' => 'ب']);
+        $this->flag();
+
+        $this->assertCount(1, $this->alerts());
+        $this->assertEquals([$a => 'أ', $b => 'ب'], json_decode($this->owner()->table('security_alerts')->value('organizations'), true));
+    }
+
+    public function test_one_run_takes_all_batches(): void
+    {
+        config(['medova.audit.batch' => 5]);
+        $this->opened(self::PERSON, self::patients(1, 31), 60);
+
+        $this->flag();
+
+        $this->assertSame([[self::PERSON, 'many_patients', 31]], $this->alerts());
+    }
+
     public function test_what_goes_on_after_an_administrator_has_seen_it_is_a_new_alert(): void
     {
         $administrator = Actors::administrator();
         $this->opened(self::PERSON, self::patients(1, 31), 60);
         $this->flag();
         $id = $this->owner()->table('security_alerts')->value('id');
-        $this->as($administrator)->postJson(self::URL."/$id/seen")->assertNoContent();
+        $this->markSeen($administrator, $id)->assertNoContent();
         $this->flag();
         $this->assertCount(1, $this->alerts());
 
-        $this->opened(self::PERSON, self::patients(32, 32), 30); // Before it was seen, and only looked at now.
+        $this->opened(self::PERSON, self::patients(32, 32), 30); // Before it was seen, but the administrator could not know.
         $this->flag();
-        $this->assertSame([[self::PERSON, 'many_patients', 32]], $this->alerts());
+        $this->assertSame([[self::PERSON, 'many_patients', 31], [self::PERSON, 'many_patients', 32]], $this->alerts());
 
         $this->opened(self::PERSON, self::patients(33, 33));
         $this->flag();
-        $this->assertSame([[self::PERSON, 'many_patients', 32], [self::PERSON, 'many_patients', 33]], $this->alerts());
+        $this->assertSame([[self::PERSON, 'many_patients', 31], [self::PERSON, 'many_patients', 33]], $this->alerts());
+        $this->markSeen($administrator, $this->owner()->table('security_alerts')->max(DB::raw('id::text')))->assertNoContent();
+
+        $this->opened(self::PERSON, self::patients(34, 34), 60); // Saved late, and from before the last one that was seen.
+        $this->flag();
+        $this->assertSame([31, 33, 34], array_column($this->alerts(), 2));
+        $this->assertSame([true, true, false], $this->owner()->table('security_alerts')->orderBy('id')->pluck('seen_at')->map(fn ($at) => $at !== null)->all());
+    }
+
+    /** What was added after the administrator opened the list would otherwise be put away unread. */
+    public function test_an_alert_that_has_grown_since_it_was_read_is_not_marked(): void
+    {
+        $administrator = Actors::administrator();
+        $this->opened(self::PERSON, self::patients(1, 31), 60);
+        $this->flag();
+        $read = $this->as($administrator)->getJson(self::URL)->json('alerts.0');
+        $this->opened(self::PERSON, self::patients(32, 45), 60);
+        $this->flag();
+
+        $this->markSeen($administrator, $read['id'], $read['changed_at'])->assertStatus(422)->assertJsonPath('error.code', 'alert_changed');
+        $this->assertNull($this->owner()->table('security_alerts')->value('seen_at'));
+        $this->markSeen($administrator, $read['id'])->assertNoContent();
+    }
+
+    public function test_an_alert_seen_while_a_run_is_adding_to_it_loses_nothing(): void
+    {
+        $administrator = Actors::administrator();
+        $this->opened(self::PERSON, self::patients(1, 31), 60);
+        $this->flag();
+        $this->opened(self::PERSON, self::patients(32, 40), 50);
+        $read = $this->as($administrator)->getJson(self::URL)->json('alerts.0');
+
+        // The run comes first: the administrator must look again.
+        [, $answer] = $this->parallel([
+            fn () => DB::connection('pgsql_audit')->transaction(function ($database) {
+                $database->select('select app.flag_unusual_access(30, 10, 5000)');
+                usleep(600_000);
+            }),
+            function () use ($administrator, $read) {
+                usleep(250_000);
+
+                return $this->markSeen($administrator, $read['id'], $read['changed_at'])->json('error.code');
+            },
+        ]);
+        $this->assertSame('alert_changed', $answer);
+        $this->assertSame([40], array_column($this->alerts(), 2));
+
+        // The administrator comes first: the rest is a new alert.
+        $this->opened(self::PERSON, self::patients(41, 42), 40);
+        $this->parallel([
+            fn () => Actor::run($administrator->id, null, function () use ($read) {
+                $changed = DB::table('security_alerts')->where('id', $read['id'])->value('changed_at');
+                $result = DB::scalar('select app.mark_alert_seen(?, ?)', [$read['id'], $changed]);
+                usleep(600_000);
+
+                return $result;
+            }),
+            function () {
+                usleep(250_000);
+                $this->flag();
+            },
+        ]);
+        $this->assertSame([40, 42], array_column($this->alerts(), 2));
         $this->assertSame([true, false], $this->owner()->table('security_alerts')->orderBy('id')->pluck('seen_at')->map(fn ($at) => $at !== null)->all());
+    }
+
+    /** One person must not be able to stop the watch over all others. */
+    public function test_a_flood_by_one_person_hides_nobody(): void
+    {
+        $this->unprotected(fn ($owner) => $owner->insert("insert into audit_logs (id, transaction_id, occurred_at, actor_user_id, action, outcome, reason, subject_type, subject_id, request_id)
+            select uuidv7(), pg_current_xact_id(), now() - make_interval(secs => 1800 - i * 0.05), ?, 'allergies_read', 'denied', 'no_consent', 'patient', uuidv7(), uuidv7() from generate_series(1, 30000) i", [self::PERSON]));
+        $this->opened(self::OTHER, self::patients(1, 40), 10);
+        $start = microtime(true);
+
+        $this->flag();
+
+        $this->assertSame([[self::PERSON, 'many_refusals', 30000], [self::OTHER, 'many_patients', 40]], $this->alerts());
+        $this->assertLessThan(8, microtime(true) - $start);
+    }
+
+    /** A batch that takes too long is tried again in halves, so the watch goes on. */
+    public function test_a_batch_that_takes_too_long_gets_smaller(): void
+    {
+        config(['medova.audit.batch' => 40, 'database.connections.pgsql_audit.server_options.statement_timeout' => '200ms']);
+        foreach (range(1, 40) as $i) { // Each in a transaction of its own.
+            $this->opened(self::PERSON, self::patients($i, $i), 10);
+        }
+        $body = $this->owner()->scalar("select pg_get_functiondef('app.next_audit_entries(xid8, uuid, integer)'::regprocedure)");
+        $this->owner()->unprepared(preg_replace('/\bbegin\b/i', 'begin if p_size > 10 then perform pg_sleep(1); end if;', $body, 1));
+
+        try {
+            $this->flag();
+            $this->assertSame([[self::PERSON, 'many_patients', 40]], $this->alerts());
+
+            $this->owner()->unprepared(preg_replace('/\bbegin\b/i', 'begin perform pg_sleep(1);', $body, 1));
+            $this->assertThrows(fn () => $this->artisan('audit:flag')->run(), QueryException::class); // Not even one entry: an error for all to see.
+        } finally {
+            $this->owner()->unprepared($body);
+        }
     }
 
     /** The doctor counts over all institutions, and what patients do in their own record is nobody else's look. */
@@ -214,9 +372,36 @@ class UnusualAccessTest extends TestCase
 
         $this->assertSame([[$doctor->id, 'many_patients', 2]], $this->alerts());
         $alert = $this->as(Actors::administrator())->getJson(self::URL)->assertOk()->assertJsonCount(1, 'alerts')->assertJsonPath('next', null)->json('alerts.0');
-        $this->assertSame(['id', 'kind', 'person', 'organizations', 'count', 'window_start', 'last_at', 'seen_at', 'seen_by'], array_keys($alert));
-        $this->assertSame([['id' => $doctor->id, 'name' => 'موظف الاختبار'], ['عيادة ب', 'مستشفى أ'], null, null], [$alert['person'], $alert['organizations'], $alert['seen_at'], $alert['seen_by']]);
-        $this->assertSame($b, $this->owner()->table('security_alerts')->value('organization_id'));
+        $this->assertSame(['id', 'kind', 'person', 'organization', 'organizations', 'count', 'window_start', 'last_at', 'changed_at', 'seen_at', 'seen_by'], array_keys($alert));
+        $this->assertSame([['id' => $doctor->id, 'name' => 'موظف الاختبار'], ['id' => null, 'name' => 'عدة مؤسسات'], null, null], [$alert['person'], $alert['organization'], $alert['seen_at'], $alert['seen_by']]);
+        $this->assertEqualsCanonicalizing([['id' => $a, 'name' => 'مستشفى أ'], ['id' => $b, 'name' => 'عيادة ب']], $alert['organizations']);
+    }
+
+    public function test_the_alert_names_the_institution_as_it_was_called_then(): void
+    {
+        config(['medova.audit.patients_per_hour' => 1]);
+        [$a, $b] = [Actors::organization(name: 'مستشفى أ'), Actors::organization(name: 'مستشفى أ')];
+        $doctor = Actors::doctor($a);
+        Actors::member($b, 'doctor', $doctor->id);
+        $administrator = Actors::administrator();
+        $open = function (SignedIn $there): void {
+            $this->consent($there, $patient = Actors::patient());
+            $this->as($there)->getJson($this->allergies($patient))->assertOk();
+        };
+        $open($doctor);
+        $open($doctor);
+        $this->owner()->table('organizations')->where('id', $a)->update(['name' => 'اسم جديد']);
+        $this->flag();
+        $shown = fn () => $this->as($administrator)->getJson(self::URL)->assertJsonCount(1, 'alerts')->json('alerts.0');
+        $this->assertSame([['id' => $a, 'name' => 'مستشفى أ'], [['id' => $a, 'name' => 'مستشفى أ']]], [$shown()['organization'], $shown()['organizations']]);
+
+        $open($doctor->in($b)); // Another one of the same name.
+        $this->flag();
+        $this->assertSame(['id' => null, 'name' => 'عدة مؤسسات'], $shown()['organization']);
+        $open($doctor); // Stays so, whatever the last run saw.
+        $this->flag();
+        $this->assertSame(['id' => null, 'name' => 'عدة مؤسسات'], $shown()['organization']);
+        $this->assertCount(2, $shown()['organizations']);
     }
 
     public function test_alert_contains_no_patient_identity(): void
@@ -250,9 +435,9 @@ class UnusualAccessTest extends TestCase
 
         foreach ([Actors::support(), Actors::finance(), Actors::manager(), Actors::doctor(), Actors::patient()] as $person) {
             $this->as($person)->getJson(self::URL)->assertStatus(404);
-            $this->as($person)->postJson(self::URL."/$id/seen")->assertStatus(404);
+            $this->markSeen($person, $id)->assertStatus(404);
             $this->assertSame(0, $this->attempt($person, fn () => DB::table('security_alerts')->count()));
-            $this->assertSame('forbidden', $this->attempt($person, fn () => DB::scalar('select app.mark_alert_seen(?)', [$id])));
+            $this->assertSame('forbidden', $this->attempt($person, fn () => DB::scalar('select app.mark_alert_seen(?, now())', [$id])));
         }
         $this->as(null)->getJson(self::URL)->assertStatus(401);
         $this->assertNull($this->owner()->table('security_alerts')->value('seen_at'));
@@ -265,16 +450,19 @@ class UnusualAccessTest extends TestCase
         $this->flag();
         $id = $this->as($first)->getJson(self::URL)->json('alerts.0.id');
 
-        $this->as($first)->postJson(self::URL."/$id/seen")->assertNoContent();
+        $this->markSeen($first, $id)->assertNoContent();
         $seen = $this->as($first)->getJson(self::URL)->json('alerts.0');
-        $this->as($second)->postJson(self::URL."/$id/seen")->assertNoContent(); // Harmless, and changes nothing.
+        $this->markSeen($second, $id)->assertNoContent(); // Harmless, and changes nothing.
 
         $this->assertSame($first->id, $seen['seen_by']);
         $this->assertEqualsWithDelta(0, now()->diffInSeconds($seen['seen_at']), 5);
         $this->assertSame($seen, $this->as($second)->getJson(self::URL)->json('alerts.0'));
         $this->assertSame([['allowed', 'security_alert_seen', $first->id, $id]], $this->audit('security%'));
-        $this->as($first)->postJson(self::URL.'/'.Str::uuid7().'/seen')->assertStatus(404);
-        $this->as($first)->postJson(self::URL.'/x/seen')->assertStatus(404);
+        $this->markSeen($first, (string) Str::uuid7(), $seen['changed_at'])->assertStatus(404);
+        $this->markSeen($first, 'x', $seen['changed_at'])->assertStatus(404);
+        foreach ([null, 'x', '2026-12-28', ['x']] as $wrong) {
+            $this->as($first)->postJson(self::URL."/$id/seen", ['changed_at' => $wrong])->assertStatus(422)->assertJsonPath('error.code', 'validation_failed');
+        }
     }
 
     public function test_an_administrator_cannot_put_the_own_alert_away(): void
@@ -284,9 +472,9 @@ class UnusualAccessTest extends TestCase
         $this->flag();
         $id = $this->owner()->table('security_alerts')->value('id');
 
-        $this->as($administrator)->postJson(self::URL."/$id/seen")->assertStatus(422)->assertJsonPath('error.code', 'own_alert');
+        $this->markSeen($administrator, $id)->assertStatus(422)->assertJsonPath('error.code', 'own_alert');
         $this->assertNull($this->owner()->table('security_alerts')->value('seen_at'));
-        $this->as($other)->postJson(self::URL."/$id/seen")->assertNoContent();
+        $this->markSeen($other, $id)->assertNoContent();
     }
 
     public function test_an_alert_is_never_taken_back_or_removed(): void
@@ -295,9 +483,9 @@ class UnusualAccessTest extends TestCase
         $this->opened(self::PERSON, self::patients(1, 31));
         $this->flag();
         $id = $this->owner()->table('security_alerts')->value('id');
-        $this->as($administrator)->postJson(self::URL."/$id/seen")->assertNoContent();
+        $this->markSeen($administrator, $id)->assertNoContent();
 
-        foreach (['update security_alerts set seen_at = null, seen_by = null', 'update security_alerts set seen_at = now()', "update security_alerts set actor_user_id = '".self::OTHER."'", 'delete from security_alerts', 'truncate security_alerts'] as $sql) {
+        foreach (['update security_alerts set seen_at = null, seen_by = null', 'update security_alerts set seen_at = now()', 'update security_alerts set count = 99, last_at = now()', "update security_alerts set actor_user_id = '".self::OTHER."'", 'delete from security_alerts', 'truncate security_alerts'] as $sql) {
             foreach ([fn () => $this->owner()->statement($sql), fn () => Actor::run($administrator->id, null, fn () => DB::statement($sql))] as $try) {
                 try {
                     $try();
@@ -412,6 +600,14 @@ class UnusualAccessTest extends TestCase
     private function flag(): void
     {
         $this->artisan('audit:flag')->assertSuccessful();
+    }
+
+    /** As it is now, if $changedAt does not say how it was read. */
+    private function markSeen(SignedIn $who, string $id, ?string $changedAt = null): TestResponse
+    {
+        $changedAt ??= CarbonImmutable::parse($this->owner()->table('security_alerts')->where('id', $id)->value('changed_at'))->format('Y-m-d\TH:i:s.u\Z');
+
+        return $this->as($who)->postJson(self::URL."/$id/seen", ['changed_at' => $changedAt]);
     }
 
     private function freshRedis(): void

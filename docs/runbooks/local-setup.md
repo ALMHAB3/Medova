@@ -90,13 +90,17 @@ A setup from before the role `medova_audit` gets the role, the passwords, the ke
 
 **The key.** `AUDIT_ARCHIVE_KEY` is 32 random bytes (`echo "base64:$(openssl rand -base64 32)"`), and never `APP_KEY`. Whoever loses it loses every copy, so keep it off the server as well. To change it, put the old one into `AUDIT_ARCHIVE_PREVIOUS_KEYS`; each file says which key it needs.
 
+**Never one configuration for all.** `php artisan config:cache` writes `DB_AUDIT_PASSWORD` and `AUDIT_ARCHIVE_KEY` in plain text into `bootstrap/cache/config.php`. If the web server reads that file, whoever takes over the application can read the whole audit and its copies. So on a real server the scheduler and the web server (with the queue workers) each have their own environment and their own cache, best in separate releases or containers under separate users, or with `APP_CONFIG_CACHE` set to a different path for each. The web server's environment has neither value. Locally both are in `backend/.env`; do not cache there.
+
+**The directory.** The export makes `AUDIT_ARCHIVE_PATH` for its own user alone (0700) and refuses one that others can open. `audit:verify` changes nothing and also works on a read-only copy.
+
 **If a command fails**, the log says `Audit not exported` or `Audit archive not verified` with the file, and nothing is lost: the next run goes on from the same place. Look closer at these:
 
 - *"is not in the archive"*: `AUDIT_ARCHIVE_PATH` is wrong or its disk is missing. If the archive is really lost, the database still has every entry: with an empty directory, run as `medova_owner` `delete from app.audit_progress where task = 'export'`, and the next export begins again with the first entry.
 - *"has file …, which the database does not know"*: the database was restored from an older backup. The later files hold entries that it has lost. **Move them to a safe place, never delete them**, and the export goes on from the last file that both have.
 - *"the position in the audit is ahead of this database"*: the database was loaded from a dump into a new server, where transactions are counted from the beginning. Restore a physical backup instead.
 - *"does not have the same entries as the database"* or *"was changed"*: someone changed the audit or the archive. Copy both before anything else.
-- The age in `select * from app.audit_ages()` grows although the runs succeed: a transaction has been open for that long, also in another database of the same server. Find it with `select pid, datname, usename, xact_start from pg_stat_activity where backend_xid is not null order by xact_start`.
+- The age in `select * from app.audit_ages()` grows although the runs succeed: something holds the lock of the command (`select pid, usename, application_name from pg_locks join pg_stat_activity using (pid) where locktype = 'advisory'`), or a transaction has been open for that long, also in another database of the same server. Find it with `select pid, datname, usename, xact_start from pg_stat_activity where backend_xid is not null order by xact_start`.
 
 **Not done:** the archive is a directory on the same server. Whoever takes over the server can delete it. A copy elsewhere that cannot be changed needs real hosting. Also open: how long the audit and its copies are kept.
 

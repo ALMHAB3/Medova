@@ -73,9 +73,10 @@ return [
             'timezone' => 'UTC',
             'sslmode' => env('DB_SSLMODE', 'prefer'),
             // The same limits: the work is done in batches, and no transaction stays open while a file is written.
+            // A statement ends sooner than the transaction, which would take the connection and the lock on the task with it.
             'server_options' => [
                 'lock_timeout' => '10s',
-                'statement_timeout' => '10s',
+                'statement_timeout' => '8s',
                 'idle_in_transaction_session_timeout' => '5s',
                 'transaction_timeout' => '10s',
             ],

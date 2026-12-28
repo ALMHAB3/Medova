@@ -17,9 +17,10 @@ final class SecurityAlertController
         return ['alerts' => $alerts->map(fn (SecurityAlert $alert) => $alert->shown())->all(), 'next' => $next];
     }
 
-    public function seen(string $alert): Response
+    public function seen(Request $request, string $alert): Response
     {
-        SecurityAlert::markSeen($alert);
+        $data = $request->validate(['changed_at' => ['bail', 'required', 'string', 'date_format:'.SecurityAlert::EXACT]]);
+        SecurityAlert::markSeen($alert, $data['changed_at']);
 
         return response()->noContent();
     }

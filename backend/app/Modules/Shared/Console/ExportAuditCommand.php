@@ -23,6 +23,7 @@ final class ExportAuditCommand extends Command
     {
         try {
             $archive = new AuditArchive;
+            $archive->prepare();
             $worked = AuditDatabase::alone('export', function (Connection $database) use ($archive) {
                 while (($plan = $this->plan($database, $archive))->planned_at !== null) {
                     $entries = array_column($database->select('select * from app.audit_entries(?, ?, ?, ?) as entry', [

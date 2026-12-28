@@ -57,12 +57,13 @@ return new class extends Migration
                 kind text not null check (kind in ('many_patients', 'many_refusals')),
                 actor_user_id uuid not null, -- No foreign key: the application can name anyone to the audit, and that must not stop the watch.
                 actor_name text,
-                organization_id uuid references app.organizations (id), -- Of the last entry that counted.
-                organization_names jsonb not null default '[]', -- All where it happened.
+                organization_id uuid references app.organizations (id), -- If it happened in one only.
+                organizations jsonb not null default '{}', -- Where it happened: each id with the name of that moment.
                 window_start timestamptz not null,
                 last_at timestamptz not null, -- The last time that the person was over the limit.
                 count integer not null,
                 raised_at timestamptz not null default now(),
+                changed_at timestamptz not null default clock_timestamp(), -- Tells whether an administrator has read all of it.
                 seen_by uuid references app.users (id),
                 seen_at timestamptz,
                 check ((seen_by is null) = (seen_at is null)),
@@ -75,8 +76,8 @@ return new class extends Migration
                 as $$
                 begin
                     if tg_op <> 'UPDATE' or (new.id, new.kind, new.actor_user_id, new.raised_at) is distinct from (old.id, old.kind, old.actor_user_id, old.raised_at)
-                        or (old.seen_at is not null and (new.seen_by, new.seen_at) is distinct from (old.seen_by, old.seen_at)) then
-                        raise exception 'an alert stays, and is seen once' using errcode = 'insufficient_privilege';
+                        or old.seen_at is not null then
+                        raise exception 'an alert stays, and never changes once it was seen' using errcode = 'insufficient_privilege';
                     end if;
                     return new;
                 end $$;
@@ -151,9 +152,33 @@ return new class extends Migration
                     order by transaction_id, id
                 $$;
 
+            -- Writes an alert as it is after a batch, and adds the institutions where that batch found something, under the names of
+            -- that moment.
+            create or replace function app.save_alert(p_alert app.security_alerts, p_since timestamptz) returns void
+                language plpgsql security definer set search_path = pg_catalog, app, pg_temp
+                as $$
+                declare
+                    found record;
+                begin
+                    select (array_agg(a.actor_name order by a.id desc) filter (where a.actor_name is not null))[1] as actor_name,
+                        coalesce(jsonb_object_agg(a.organization_id, a.organization_name order by a.id) filter (where a.organization_id is not null and a.organization_name is not null), '{}') as organizations
+                    into found from app.audit_logs a
+                    where a.actor_user_id = p_alert.actor_user_id and a.occurred_at > p_since and a.occurred_at <= p_alert.last_at
+                        and a.subject_type = 'patient' and a.outcome = case p_alert.kind when 'many_patients' then 'allowed' else 'denied' end;
+                    p_alert.actor_name := coalesce(found.actor_name, p_alert.actor_name);
+                    p_alert.organizations := p_alert.organizations || found.organizations;
+                    p_alert.organization_id := (select o.id from app.organizations o where p_alert.organizations ? o.id::text
+                        and (select count(*) from jsonb_object_keys(p_alert.organizations)) = 1);
+                    p_alert.changed_at := clock_timestamp();
+
+                    insert into app.security_alerts select (p_alert).*
+                    on conflict (id) do update set actor_name = excluded.actor_name, organizations = excluded.organizations, organization_id = excluded.organization_id,
+                        window_start = excluded.window_start, last_at = excluded.last_at, count = excluded.count, changed_at = excluded.changed_at;
+                end $$;
+
             -- Looks at the next entries, and at every hour that one of them belongs to: so nothing depends on when this runs, and an
-            -- entry that was saved late completes the hours that were looked at without it. Running over the same hours again
-            -- changes nothing. Returns how many entries there were.
+            -- entry that was saved late completes the hours that were looked at without it. Entries after this batch do not count
+            -- yet, so an alert holds exactly what lies before the position. Returns how many entries there were.
             create or replace function app.flag_unusual_access(p_patients integer, p_refusals integer, p_size integer) returns integer
                 language plpgsql security definer set search_path = pg_catalog, app, pg_temp
                 as $$
@@ -163,7 +188,7 @@ return new class extends Migration
                     upto record;
                     high record;
                     alert app.security_alerts;
-                    touched uuid[] := '{}';
+                    since timestamptz; -- Of what this batch adds to the alert.
                 begin
                     insert into app.audit_progress (task) values ('flag') on conflict do nothing;
                     select * into progress from app.audit_progress where task = 'flag' for update;
@@ -171,56 +196,72 @@ return new class extends Migration
 
                     -- Every opening adds one until an hour later, or until the same person opens the same patient again: so the sum at
                     -- any moment is the number of different patients in the hour before it. Every refusal adds one for an hour.
+                    -- "news" is the same sum of the new entries alone: without any, that hour was judged before.
                     for high in
                         with fresh as materialized (
-                            select actor_user_id, min(occurred_at) as since, max(occurred_at) as until from app.audit_logs
+                            select actor_user_id, min(occurred_at) as since, max(occurred_at) as until,
+                                (select id from app.patients where user_id = actor_user_id) as own_record
+                            from app.audit_logs
                             where (transaction_id, id) > (progress.transaction_id, progress.entry_id) and (transaction_id, id) <= (upto.transaction_id, upto.entry_id)
                                 and subject_type = 'patient' and actor_user_id is not null
                             group by actor_user_id
                         ), entry as (
                             select a.actor_user_id, case a.outcome when 'allowed' then 'many_patients' else 'many_refusals' end as kind, a.occurred_at as at,
+                                ((a.transaction_id, a.id) > (progress.transaction_id, progress.entry_id))::integer as new,
                                 case a.outcome when 'allowed' then lead(a.occurred_at) over (partition by a.actor_user_id, a.outcome, a.subject_id order by a.occurred_at, a.id) end as again
                             from fresh f cross join lateral (
                                 select * from app.audit_logs l
                                 where l.actor_user_id = f.actor_user_id and l.occurred_at > f.since - span and l.occurred_at < f.until + span and l.subject_type = 'patient'
-                                    and l.actor_user_id is distinct from (select user_id from app.patients where id = l.subject_id) -- The own record.
+                                    and (l.transaction_id, l.id) <= (upto.transaction_id, upto.entry_id) and l.subject_id is distinct from f.own_record
                                 offset 0 -- Keeps PostgreSQL, which cannot guess how few people these are, from reading the whole table.
                             ) a
                         ), step as (
-                            select actor_user_id, kind, at, 1 as change from entry
-                            union all select actor_user_id, kind, least(at + span, again), -1 from entry
+                            select actor_user_id, kind, at, 1 as change, new from entry
+                            union all select actor_user_id, kind, least(at + span, again), -1, -new from entry
                         ), level as (
-                            select actor_user_id, kind, at, change, sum(change) over (partition by actor_user_id, kind order by at) as count from step
+                            select actor_user_id, kind, at, change, sum(change) over sofar as count, sum(new) over sofar as news from step
+                            window sofar as (partition by actor_user_id, kind order by at)
                         )
-                        select distinct l.actor_user_id, l.kind, l.at, l.count from level l join fresh f using (actor_user_id)
-                        where l.change = 1 and l.at >= f.since and l.count > case l.kind when 'many_patients' then p_patients else p_refusals - 1 end
-                        order by l.at
+                        select distinct actor_user_id, kind, at, count from level
+                        where change = 1 and news > 0 and count > case kind when 'many_patients' then p_patients else p_refusals - 1 end
+                        order by actor_user_id, kind, at
                     loop
-                        -- One alert for as long as it goes on, with less than an hour between. What is new after it was seen is another.
-                        select * into alert from app.security_alerts where actor_user_id = high.actor_user_id and kind = high.kind order by id desc limit 1;
-                        if alert.id is not null and high.at < alert.last_at + span and (alert.seen_at is null or high.at <= alert.seen_at) then
-                            update app.security_alerts set count = greatest(count, high.count), last_at = greatest(last_at, high.at), window_start = least(window_start, high.at - span)
-                            where id = alert.id;
-                        else
-                            insert into app.security_alerts (kind, actor_user_id, window_start, last_at, count) values (high.kind, high.actor_user_id, high.at - span, high.at, high.count)
-                            returning * into alert;
+                        -- One person after another, and an alert is written once, when the next one begins: a flood by one person must
+                        -- not take so long that nobody is watched any more.
+                        if alert.id is null or (alert.actor_user_id, alert.kind) <> (high.actor_user_id, high.kind) then
+                            if alert.id is not null then
+                                perform app.save_alert(alert, since);
+                            end if;
+                            -- Whoever marks it as seen now waits, and then finds that it has changed.
+                            select * into alert from app.security_alerts where actor_user_id = high.actor_user_id and kind = high.kind order by id desc limit 1 for update;
+                            since := high.at - span;
+                            if alert.seen_at is not null then
+                                alert := null; -- Nothing of this was in it.
+                            end if;
                         end if;
-                        if alert.id <> all (touched) then
-                            touched := touched || alert.id;
+                        -- One alert for as long as it goes on, with less than an hour between.
+                        if alert.id is null or high.at >= alert.last_at + span then
+                            if alert.id is not null then
+                                perform app.save_alert(alert, since);
+                            end if;
+                            since := high.at - span;
+                            alert := null;
+                            alert.id := uuidv7();
+                            alert.kind := high.kind;
+                            alert.actor_user_id := high.actor_user_id;
+                            alert.organizations := '{}';
+                            alert.window_start := since;
+                            alert.last_at := high.at;
+                            alert.count := high.count;
+                            alert.raised_at := now();
                         end if;
+                        alert.window_start := least(alert.window_start, high.at - span);
+                        alert.last_at := greatest(alert.last_at, high.at);
+                        alert.count := greatest(alert.count, high.count);
                     end loop;
-
-                    update app.security_alerts s set actor_name = n.actor_name, organization_names = n.organization_names,
-                        organization_id = (select id from app.organizations where id = n.organization_id)
-                    from app.security_alerts t cross join lateral (
-                        select (array_agg(a.actor_name order by a.id desc) filter (where a.actor_name is not null))[1] as actor_name,
-                            (array_agg(a.organization_id order by a.id desc) filter (where a.organization_id is not null))[1] as organization_id,
-                            coalesce(jsonb_agg(distinct a.organization_name) filter (where a.organization_name is not null), '[]') as organization_names
-                        from app.audit_logs a
-                        where a.actor_user_id = t.actor_user_id and a.occurred_at > t.window_start and a.occurred_at <= t.last_at
-                            and a.subject_type = 'patient' and a.outcome = case t.kind when 'many_patients' then 'allowed' else 'denied' end
-                    ) n
-                    where s.id = t.id and t.id = any (touched);
+                    if alert.id is not null then
+                        perform app.save_alert(alert, since);
+                    end if;
 
                     update app.audit_progress set transaction_id = coalesce(upto.transaction_id, transaction_id), entry_id = coalesce(upto.entry_id, entry_id),
                         done_at = case when coalesce(upto.entries, 0) < p_size then clock_timestamp() else done_at end
@@ -242,8 +283,8 @@ return new class extends Migration
                 language sql security definer set search_path = pg_catalog, app, pg_temp
                 as $$ update app.audit_progress set told_at = now() where task = 'flag' $$;
 
-            -- Never by the person whom it is about.
-            create or replace function app.mark_alert_seen(p_id uuid) returns text
+            -- As it was read: if it has grown since, it must be read again. Never by the person whom it is about.
+            create or replace function app.mark_alert_seen(p_id uuid, p_changed_at timestamptz) returns text
                 language plpgsql security definer set search_path = pg_catalog, app, pg_temp
                 as $$
                 begin
@@ -251,11 +292,11 @@ return new class extends Migration
                         return 'forbidden';
                     end if;
                     update app.security_alerts set seen_by = app.current_user_id(), seen_at = clock_timestamp()
-                    where id = p_id and seen_at is null and actor_user_id <> app.current_user_id();
+                    where id = p_id and seen_at is null and changed_at = p_changed_at and actor_user_id <> app.current_user_id();
                     if found then
                         return 'seen';
                     end if;
-                    return coalesce((select case when actor_user_id = app.current_user_id() then 'own' else 'before' end from app.security_alerts where id = p_id), 'absent');
+                    return coalesce((select case when actor_user_id = app.current_user_id() then 'own' when seen_at is null then 'changed' else 'before' end from app.security_alerts where id = p_id), 'absent');
                 end $$;
 
             -- For the readiness check: seconds since each command had nothing left to do, or since the oldest entry that waits, if that
@@ -271,13 +312,13 @@ return new class extends Migration
                 $$;
 
             revoke execute on function app.next_audit_entries(xid8, uuid, integer), app.plan_audit_export(integer), app.confirm_audit_export(bigint, text),
-                app.audit_export_progress(), app.audit_entries(xid8, uuid, xid8, uuid), app.flag_unusual_access(integer, integer, integer),
-                app.administrators_to_tell(), app.administrators_were_told(), app.mark_alert_seen(uuid), app.audit_ages() from public;
+                app.audit_export_progress(), app.audit_entries(xid8, uuid, xid8, uuid), app.save_alert(app.security_alerts, timestamptz), app.flag_unusual_access(integer, integer, integer),
+                app.administrators_to_tell(), app.administrators_were_told(), app.mark_alert_seen(uuid, timestamptz), app.audit_ages() from public;
             -- medova_audit is the role of two commands. An ordinary request runs as medova_app and must not read the audit through these.
             grant execute on function app.plan_audit_export(integer), app.confirm_audit_export(bigint, text), app.audit_export_progress(),
                 app.audit_entries(xid8, uuid, xid8, uuid), app.flag_unusual_access(integer, integer, integer), app.administrators_to_tell(),
                 app.administrators_were_told() to medova_audit;
-            grant execute on function app.mark_alert_seen(uuid), app.audit_ages() to medova_app;
+            grant execute on function app.mark_alert_seen(uuid, timestamptz), app.audit_ages() to medova_app;
             SQL);
     }
 
@@ -285,8 +326,8 @@ return new class extends Migration
     {
         DB::unprepared(<<<'SQL'
             drop function app.next_audit_entries(xid8, uuid, integer), app.plan_audit_export(integer), app.confirm_audit_export(bigint, text),
-                app.audit_export_progress(), app.audit_entries(xid8, uuid, xid8, uuid), app.flag_unusual_access(integer, integer, integer),
-                app.administrators_to_tell(), app.administrators_were_told(), app.mark_alert_seen(uuid), app.audit_ages();
+                app.audit_export_progress(), app.audit_entries(xid8, uuid, xid8, uuid), app.save_alert(app.security_alerts, timestamptz), app.flag_unusual_access(integer, integer, integer),
+                app.administrators_to_tell(), app.administrators_were_told(), app.mark_alert_seen(uuid, timestamptz), app.audit_ages();
             drop table app.security_alerts, app.audit_progress;
             drop function app.keep_alert();
 

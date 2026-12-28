@@ -5,9 +5,11 @@ namespace Tests\Feature\Shared;
 use App\Modules\Shared\Actor;
 use App\Modules\Shared\Audit;
 use App\Modules\Shared\AuditArchive;
+use App\Modules\Shared\AuditArchiveError;
 use Illuminate\Console\Scheduling\Schedule;
 use Illuminate\Database\Connection;
 use Illuminate\Database\QueryException;
+use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\File;
 use Illuminate\Support\Str;
@@ -35,7 +37,7 @@ class AuditExportTest extends TestCase
         $this->archive = "$parent/archive";
         $this->beforeApplicationDestroyed(fn () => File::deleteDirectory($parent));
         config(['logging.default' => 'single', 'logging.channels.single.path' => "$parent/log"]);
-        config(['filesystems.disks.audit-archive.root' => $this->archive, 'medova.audit.archive_key' => self::key(), 'medova.audit.previous_archive_keys' => [], 'medova.audit.batch' => 3]);
+        config(['medova.audit.archive_path' => $this->archive, 'medova.audit.archive_key' => self::key(), 'medova.audit.previous_archive_keys' => [], 'medova.audit.batch' => 3]);
     }
 
     public function test_every_entry_is_exported_once_in_batches_with_all_its_columns(): void
@@ -86,6 +88,7 @@ class AuditExportTest extends TestCase
     #[TestWith(['confirming'])]
     #[TestWith(['writing the file'])]
     #[TestWith(['writing the manifest'])]
+    #[TestWith(['writing under another name first'])]
     public function test_export_resumes_without_gap_or_duplicate_after_a_failed_run(string $when): void
     {
         $this->write(2);
@@ -105,9 +108,9 @@ class AuditExportTest extends TestCase
         $this->assertExported(2, files: 1); // The third is in a file that does not count yet.
         $this->verify();
 
-        $blocked = ['confirming' => null, 'writing the file' => $left, 'writing the manifest' => $manifest][$when];
+        $blocked = ['confirming' => null, 'writing the file' => $left, 'writing the manifest' => $manifest, 'writing under another name first' => dirname($left).'/.'.basename($left).'.tmp'][$when];
         if ($blocked !== null) {
-            unlink($blocked);
+            @unlink($blocked);
             mkdir($blocked);
             touch("$blocked/x");
             $this->artisan('audit:export')->assertFailed();
@@ -215,7 +218,7 @@ class AuditExportTest extends TestCase
 
         try {
             foreach ([null, '', 'relative/archive', storage_path('app/audit'), public_path('audit'), base_path(), dirname($this->archive).'-link/audit'] as $path) {
-                config(['filesystems.disks.audit-archive.root' => $path]);
+                config(['medova.audit.archive_path' => $path]);
                 $this->artisan('audit:export')->assertFailed();
             }
         } finally {
@@ -263,6 +266,20 @@ class AuditExportTest extends TestCase
             'another count' => [fn (self $t, array $f) => $rewrite(AuditArchive::manifestOf($f[1]), ['entries' => 2]), '0000000002'],
             'another manifest that says the same' => [fn (self $t, array $f) => $edit(AuditArchive::manifestOf($f[1]), fn (string $json) => "$json "), '0000000003'],
             'another manifest at the end' => [fn (self $t, array $f) => $edit(AuditArchive::manifestOf($f[2]), fn (string $json) => "$json "), '0000000003'],
+            'an older file as a newer one' => [function (self $t, array $f) {
+                [$old, $new] = [explode("\n", file_get_contents($f[0]), 2), json_decode(file_get_contents(AuditArchive::manifestOf($f[1])), true)];
+                $t->forge($f[1], $new, $old[1]);
+            }, '0000000002_.* was changed'],
+            'a file cut off at a good place' => [function (self $t, array $f) {
+                [$entries, $manifest] = [(new AuditArchive)->read($f[1])[1], json_decode(file_get_contents(AuditArchive::manifestOf($f[1])), true)];
+                [$state, $nonce] = sodium_crypto_secretstream_xchacha20poly1305_init_push(base64_decode(substr(config('medova.audit.archive_key'), 7)));
+                $header = json_encode(array_diff_key($manifest, ['sha256' => 0]));
+                $t->forge($f[1], $manifest, $nonce.sodium_crypto_secretstream_xchacha20poly1305_push($state, gzencode(implode("\n", $entries)), $header));
+            }, '0000000002_.* was changed'],
+            'a header whose key is no text' => [fn (self $t, array $f) => $t->forge($f[1], ['key' => ['x']] + json_decode(file_get_contents(AuditArchive::manifestOf($f[1])), true), 'x'), '0000000002'],
+            'a header whose number is no number' => [fn (self $t, array $f) => $t->forge($f[1], ['number' => ['x']] + json_decode(file_get_contents(AuditArchive::manifestOf($f[1])), true), 'x'), '0000000002'],
+            'a header that is no object' => [fn (self $t, array $f) => $t->forge($f[1], ['x'], 'x'), '0000000002'],
+            'two files with one number' => [fn (self $t, array $f) => copy($f[1], str_replace('0000000002_', '0000000002_1', $f[1])), '0000000002'],
             'an empty manifest' => [fn (self $t, array $f) => file_put_contents(AuditArchive::manifestOf($f[1]), ''), '0000000002'],
             'files from later than the database' => [fn (self $t, array $f) => $t->owner()->table('audit_progress')->update(['number' => 1, 'manifest_hash' => hash_file('sha256', AuditArchive::manifestOf($f[0]))]), '0000000002'],
             'an entry changed in the database' => [fn (self $t) => $t->withoutTriggers("update audit_logs set action = 'another_action' where id = (select max(id::text)::uuid from audit_logs)"), '0000000003'],
@@ -282,7 +299,75 @@ class AuditExportTest extends TestCase
 
         $damage($this, $this->files());
 
-        $this->artisan('audit:verify')->expectsOutputToContain($number)->assertFailed();
+        $this->assertSame(1, Artisan::call('audit:verify'));
+        $this->assertMatchesRegularExpression("/$number/", Artisan::output());
+    }
+
+    public function test_two_files_with_one_number_stop_the_export(): void
+    {
+        $this->write(1);
+        $this->export();
+        copy($this->files()[0], str_replace('0000000001_', '0000000001_1', $this->files()[0]));
+        $this->write(1);
+
+        $this->artisan('audit:export')->assertFailed();
+        $this->assertCount(2, $this->files());
+    }
+
+    /** What the archive holds is compared with what was to be written before anything is confirmed. */
+    public function test_a_file_is_read_back(): void
+    {
+        $this->write(2);
+        $plan = DB::connection('pgsql_audit')->selectOne('select * from app.plan_audit_export(3)');
+        $archive = new AuditArchive;
+        $archive->prepare();
+
+        $this->assertThrows(fn () => $archive->write($plan, ['{}']), AuditArchiveError::class);
+        $this->assertThrows(fn () => $archive->write($plan, ["{}\n{}"]), AuditArchiveError::class);
+        $this->assertSame(64, strlen($archive->write($plan, ['{}', '{}'])));
+    }
+
+    public function test_only_the_file_that_was_planned_can_be_confirmed(): void
+    {
+        $confirm = function (int $number): string {
+            try {
+                DB::connection('pgsql_audit')->select('select app.confirm_audit_export(?, ?)', [$number, str_repeat('a', 64)]);
+
+                return 'confirmed';
+            } catch (QueryException $e) {
+                return $e->getCode();
+            }
+        };
+        $this->write(1);
+        $this->export();
+
+        $this->assertSame(['55000', '55000'], [$confirm(1), $confirm(2)]); // Nothing is planned.
+        $this->write(1);
+        DB::connection('pgsql_audit')->select('select app.plan_audit_export(3)');
+        $this->assertSame(['55000', '55000', 'confirmed', '55000'], [$confirm(1), $confirm(3), $confirm(2), $confirm(2)]);
+    }
+
+    /** A copy for a drill or an auditor may be read-only, or belong to a group. Only the export needs a private place, and makes it. */
+    public function test_verify_changes_nothing_and_the_export_refuses_an_open_directory(): void
+    {
+        $this->write(1);
+        $this->export();
+
+        foreach ([0555, 0755, 0750, 0701] as $mode) {
+            chmod($this->archive, $mode);
+            touch($this->archive, 1_000_000);
+            $this->verify();
+            $this->write(1);
+            $mode === 0555 || $this->artisan('audit:export')->assertFailed();
+            clearstatcache();
+            $this->assertSame([$mode, 1_000_000], [fileperms($this->archive) & 0777, filemtime($this->archive)]);
+        }
+        chmod($this->archive, 0700);
+        $this->export();
+        $this->verify();
+        File::deleteDirectory($this->archive);
+        $this->artisan('audit:verify')->assertFailed();
+        $this->assertDirectoryDoesNotExist($this->archive);
     }
 
     /** Two files that change places are each whole, so only what they say about themselves can tell. */
@@ -353,6 +438,15 @@ class AuditExportTest extends TestCase
             $event->finish($this->app, 1);
             $this->assertStringContainsString("Scheduled command failed {\"command\":\"$command\"}", $this->logged());
         }
+    }
+
+    /** A file that fits its manifest. @param  array<mixed>  $manifest */
+    public function forge(string $file, array $manifest, string $rest): void
+    {
+        unset($manifest['sha256']);
+        $bytes = json_encode($manifest)."\n$rest";
+        file_put_contents($file, $bytes);
+        file_put_contents(AuditArchive::manifestOf($file), json_encode($manifest + ['sha256' => hash('sha256', $bytes)]));
     }
 
     public function withoutTriggers(string $sql): void

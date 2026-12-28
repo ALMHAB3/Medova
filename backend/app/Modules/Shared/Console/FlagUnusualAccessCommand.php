@@ -7,6 +7,7 @@ use App\Modules\Accounts\User;
 use App\Modules\Shared\AuditDatabase;
 use Illuminate\Console\Command;
 use Illuminate\Database\Connection;
+use Illuminate\Database\QueryException;
 
 /**
  * Raises an alert for whoever opens the records of too many patients, or is refused too often, in an hour. The database does the
@@ -24,7 +25,13 @@ final class FlagUnusualAccessCommand extends Command
             $size = config('medova.audit.batch');
 
             do {
-                $entries = $database->scalar('select app.flag_unusual_access(?, ?, ?)', [config('medova.audit.patients_per_hour'), config('medova.audit.refusals_per_hour'), $size]);
+                try {
+                    $entries = $database->scalar('select app.flag_unusual_access(?, ?, ?)', [config('medova.audit.patients_per_hour'), config('medova.audit.refusals_per_hour'), $size]);
+                } catch (QueryException $e) {
+                    // Took too long, and nothing of it was saved. Fewer at a time, rather than never getting past them.
+                    $size > 1 && $e->getCode() === '57014' ? $size = intdiv($size, 2) : throw $e;
+                    $entries = $size;
+                }
             } while ($entries === $size);
 
             $administrators = $database->select('select * from app.administrators_to_tell() as id');

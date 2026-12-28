@@ -28,6 +28,20 @@ final class AuditArchive
         $this->directory = self::directory();
     }
 
+    /** Before writing: makes the directory for the owner of the process alone, or refuses one that others can open. Reading needs neither. */
+    public function prepare(): void
+    {
+        clearstatcache();
+
+        if (! file_exists($this->directory)) {
+            if (! @mkdir($this->directory, 0700, true) || ! self::sync(dirname($this->directory))) {
+                throw new AuditArchiveError('The directory AUDIT_ARCHIVE_PATH cannot be made.');
+            }
+        } elseif (! is_dir($this->directory) || (fileperms($this->directory) & 0077) !== 0) {
+            throw new AuditArchiveError('AUDIT_ARCHIVE_PATH must be a directory that only its owner can open (0700).');
+        }
+    }
+
     /**
      * Writes the file that app.plan_audit_export planned, or writes it again, and returns the hash of its manifest once both are
      * on the disk and have been read back.
@@ -87,6 +101,9 @@ final class AuditArchive
     {
         $files = [];
 
+        if (! is_dir($this->directory)) {
+            return [];
+        }
         foreach (scandir($this->directory) as $name) {
             if (preg_match('/^((\d{10})_[^.]+\.jsonl\.gz\.enc)(\.manifest\.json)?$/D', $name, $part) === 1) {
                 if (($files[(int) $part[2]] ??= "$this->directory/$part[1]") !== "$this->directory/$part[1]") {
@@ -121,10 +138,10 @@ final class AuditArchive
         } catch (JsonException) {
             throw new AuditArchiveError("$name or its manifest cannot be read.");
         }
-        if (! is_array($manifest) || ! is_array($about) || $manifest !== $about + ['sha256' => hash('sha256', $bytes)] || ! str_starts_with($name, sprintf('%010d_', $about['number'] ?? 0))) {
+        if (! is_array($manifest) || ! is_array($about) || ! is_int($about['number'] ?? null) || ! is_string($about['key'] ?? null) || $manifest !== $about + ['sha256' => hash('sha256', $bytes)] || ! str_starts_with($name, sprintf('%010d_', $about['number']))) {
             throw new AuditArchiveError("$name does not fit its manifest.");
         }
-        $key = $this->keys[$about['key'] ?? ''] ?? throw new AuditArchiveError("$name was encrypted with a key that is not configured.");
+        $key = $this->keys[$about['key']] ?? throw new AuditArchiveError("$name was encrypted with a key that is not configured.");
         $length = SODIUM_CRYPTO_SECRETSTREAM_XCHACHA20POLY1305_HEADERBYTES;
         $opened = false;
 
@@ -164,7 +181,7 @@ final class AuditArchive
 
         try {
             $written = ($file = @fopen($temporary, 'w')) !== false && @fwrite($file, $bytes) === strlen($bytes) && fsync($file) && fclose($file)
-                && @rename($temporary, $path) && ($file = @fopen($path, 'r')) !== false && fsync($file) && fclose($file);
+                && @rename($temporary, $path) && self::sync($this->directory);
         } finally {
             umask($umask);
         }
@@ -173,10 +190,16 @@ final class AuditArchive
         }
     }
 
-    /** Made for the owner of the process alone. Never where the application, and so perhaps the web server, has its files. */
+    /** The names in a directory are safe only once it is on the disk itself. */
+    private static function sync(string $directory): bool
+    {
+        return ($handle = @fopen($directory, 'r')) !== false && fsync($handle) && fclose($handle);
+    }
+
+    /** Never where the application, and so perhaps the web server, has its files. */
     private static function directory(): string
     {
-        $path = (string) config('filesystems.disks.audit-archive.root');
+        $path = (string) config('medova.audit.archive_path');
 
         if (! str_starts_with($path, '/')) {
             throw new AuditArchiveError('AUDIT_ARCHIVE_PATH must be an absolute path.');
@@ -185,11 +208,8 @@ final class AuditArchive
         if (str_contains($path, '/..') || str_starts_with(realpath($existing).'/', realpath(base_path()).'/')) {
             throw new AuditArchiveError('AUDIT_ARCHIVE_PATH must be outside the application.');
         }
-        if ((! is_dir($path) && ! @mkdir($path, 0700, true)) || ! @chmod($path, 0700)) {
-            throw new AuditArchiveError('The directory AUDIT_ARCHIVE_PATH cannot be made or is not ours.');
-        }
 
-        return realpath($path);
+        return rtrim($path, '/');
     }
 
     private static function key(#[SensitiveParameter] string $value): string

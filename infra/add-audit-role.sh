@@ -5,8 +5,11 @@ set -euo pipefail
 umask 077
 cd "$(dirname "$0")/.."
 
-add() { # file, name, value: only if the file does not have the name yet
-    grep -q "^$2=" "$1" || printf '%s=%s\n' "$2" "$3" >> "$1"
+add() { # file, name, value: only if the file has no value for the name yet
+    grep -q "^$2=." "$1" && return
+    sed -i "/^$2=\$/d" "$1"
+    [ -z "$(tail -c 1 "$1")" ] || echo >> "$1" # The last line may have no end.
+    printf '%s=%s\n' "$2" "$3" >> "$1"
 }
 
 add .env MEDOVA_AUDIT_PASSWORD "$(openssl rand -hex 24)"

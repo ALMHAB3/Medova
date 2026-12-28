@@ -10,6 +10,7 @@ return [
         'patients_per_hour' => 30,
         'refusals_per_hour' => 10, // This many refused tries at records in any 60 minutes raise one.
         'batch' => 5000, // Entries in one transaction, and in one file of the archive.
+        'archive_path' => env('AUDIT_ARCHIVE_PATH'), // Outside the application. On this server, so not yet the copy off it.
         'archive_key' => env('AUDIT_ARCHIVE_KEY'),
         'previous_archive_keys' => array_filter(explode(',', (string) env('AUDIT_ARCHIVE_PREVIOUS_KEYS', ''))), // To read older files.
     ],
