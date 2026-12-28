@@ -205,7 +205,7 @@ fi
 # --- Restoring ---------------------------------------------------------------------------------------------------------------
 
 choice=$(gosu postgres "$tools/archive.pl" choose "$@")
-read -r backup timeline end <<<"$choice"
+read -r backup timeline end beginning <<<"$choice"
 count
 echo "From backup $backup along timeline $timeline."
 target=(--type=default)
@@ -221,6 +221,12 @@ wait "$child"
 child=
 
 run_alone "$timeline"
+# PostgreSQL stops at the first change with a later time. If the clock was once ahead, that can be one from long before.
+if [[ $1 != latest ]] && ((16#$high * 4294967296 + 16#$low < beginning)); then
+    echo "The clock of the server was wrong at some time: by the times of the changes this moment comes before timeline $timeline, which was" >&2
+    echo "in use then. So it cannot be found by its time. All of that timeline, up to its end: restore.sh latest $timeline" >&2
+    exit 1
+fi
 
 trap - EXIT
 trap '' TERM HUP INT

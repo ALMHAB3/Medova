@@ -3,7 +3,7 @@
 # number than all before: from there the database goes on differently, while the archive keeps the old one as well. restore.sh writes
 # into the history of each since when it is in use, so the newest is always the one in use, and any moment belongs to exactly one.
 # PostgreSQL alone would take the newest for every moment. Runs as the user postgres and changes nothing.
-#   archive.pl choose latest|<moment with zone> [timeline]   prints: backup, timeline, number of its last file
+#   archive.pl choose latest|<moment with zone> [timeline]   prints: backup, timeline, number of its last file, position (in bytes) where it begins
 #   archive.pl gaps                                          ends with 1 if something is missing that the next restore may need
 #   archive.pl own <data directory>                          prints its timeline
 #   archive.pl highest [<data directory>...]                 prints the highest timeline in the archive and in these
@@ -116,7 +116,7 @@ sub choose {
     @from = grep { $ENV{MEDOVA_BACKUP} ? $_->{label} eq $ENV{MEDOVA_BACKUP} : !$_->{error} } @from;
     refuse('No backup leads to it.' . (@backups ? ' The oldest moment is ' . local_time($backups[0]{timestamp}{stop} + 1) . '.' : ''), list()) if !@from;
     # Its first file may not be there yet, but the way to its beginning must be.
-    print "$from[-1]{label} $timeline ", max(last_file($timeline), map { int($_->[1] / $SEGMENT) } @{ $before{$timeline} // [] }), "\n";
+    print "$from[-1]{label} $timeline ", max(last_file($timeline), map { int($_->[1] / $SEGMENT) } @{ $before{$timeline} // [] }), ' ', @{ $before{$timeline} // [] } ? $before{$timeline}[-1][1] : 0, "\n";
 }
 
 # pgbackrest verify does not notice a file that is gone. Needed is one file after another, from the start of a backup to now: on each

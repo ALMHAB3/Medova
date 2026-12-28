@@ -395,6 +395,34 @@ restore latest
 start || die "After old backups went away the database does not start."
 check_database "$work/end" || die "After old backups went away the end is something else."
 
+say "Times that mislead: a clock that was ahead, and a disk that hangs"
+sleep 1.5
+early=$(now)
+sleep 1
+data mark by_a_wrong_clock >/dev/null
+fingerprint >"$work/end"
+stop
+restore latest
+start || die "The database does not start."
+# As if the timeline had begun before the last changes of the one before it: so it looks after a clock that was ahead.
+present=$(printf '%08X' "$(choose latest 2>/dev/null | cut -d ' ' -f 2)")
+history_says() { # since when
+    in_backups "file=\$PGDATA/pg_wal/$present.history; sed -i 's/in use since [0-9.]*\$/in use since $1/' \"\$file\"; pgbackrest --stanza=medova --log-level-console=off archive-push \"\$file\""
+}
+since=$(in_backups "sed -n 's/.*in use since \([0-9.]*\)\$/\1/p' \"\$PGDATA/pg_wal/$present.history\" | tail -1")
+history_says "$(sql <<<"select extract(epoch from '$early'::timestamptz) - 0.2")"
+stop
+must_fail "a moment that a wrong clock puts before its timeline" "The clock of the server was wrong" restore "$early"
+start || die "After a restore that was refused the database does not start."
+check_database "$work/end" || die "After a restore that was refused the data is not as it was."
+history_says "$since"
+stop
+repository 'cd backup/medova; mv backup.info backup.info.good; mkfifo backup.info'
+start || die "The database does not start while the disk of the backups hangs."
+[[ $("${compose[@]}" logs --no-log-prefix --since 2m db 2>&1) == *'their disk does not answer'* ]] || die "Nobody says that the disk of the backups hangs."
+! "${compose[@]}" exec -T db pgrep pgbackrest || die "What waited for the disk of the backups is still there."
+in_backups 'cd backup/medova; mv backup.info.good backup.info'
+
 say "A timeline that the archive does not know of, and data that was put back by hand"
 highest() { choose latest 2>/dev/null | cut -d ' ' -f 2; }
 number=$(highest)
@@ -487,7 +515,7 @@ create table drill_page as select n from generate_series(1, 1000) n; checkpoint"
 "${compose[@]}" exec -T -u postgres db bash -euc 'page=$PGDATA/$(psql -qAtX -d postgres -c "select pg_relation_filepath('"'drill_page'"')"); printf broken | dd of="$page" bs=1 seek=9000 conv=notrunc status=none'
 last_good=$(choose latest)
 must_fail "a damaged page of the database, in the backup" "has damaged pages" backup
-[[ $(choose latest) == "${last_good% *}"* ]] || die "A backup with damaged pages would be restored."
+[[ $(choose latest) == "${last_good%% *} "* ]] || die "A backup with damaged pages would be restored."
 sql <<<"\\connect postgres
 drop table drill_page"
 [[ $(status) == "$last" ]] || die "A backup with a fault counts as a good one."

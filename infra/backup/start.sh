@@ -16,7 +16,12 @@ flock -n 7 || {
 # old backups would go away with files that are needed, and the next restore would bring the other data. restore.sh gives it a new one.
 if [[ -f $PGDATA/PG_VERSION ]]; then
     tool=$(dirname "$0")/archive.pl
-    newest=$(gosu postgres "$tool" highest 2>/dev/null) || newest=0 # The database also starts without its backups.
+    # The database also starts without its backups, and when their disk hangs. "timeout" ends pgBackRest as well; without the lock,
+    # because a process that a disk holds up does not end.
+    newest=$(timeout -k 5 30 gosu postgres "$tool" highest 2>/dev/null 7>&-) || {
+        newest=0
+        echo "WARNING: the backups cannot be read, or their disk does not answer. The database starts without them." >&2
+    }
     if (($(gosu postgres "$tool" own "$PGDATA") < newest)); then
         echo "NOT STARTED: this data was put here by hand, and the archive has gone on without it. Run: restore.sh back current" >&2
         exit 1
