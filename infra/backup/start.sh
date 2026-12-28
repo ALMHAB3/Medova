@@ -12,4 +12,14 @@ flock -n 7 || {
     echo "NOT STARTED: a restore was cut off before its end. Run restore.sh again, or 'restore.sh back' for the data from before." >&2
     exit 1
 }
+# Data that was put back by hand has the timeline that it had before, and the archive would take what a later one did for the present:
+# old backups would go away with files that are needed, and the next restore would bring the other data. restore.sh gives it a new one.
+if [[ -f $PGDATA/PG_VERSION ]]; then
+    tool=$(dirname "$0")/archive.pl
+    newest=$(gosu postgres "$tool" highest 2>/dev/null) || newest=0 # The database also starts without its backups.
+    if (($(gosu postgres "$tool" own "$PGDATA") < newest)); then
+        echo "NOT STARTED: this data was put here by hand, and the archive has gone on without it. Run: restore.sh back current" >&2
+        exit 1
+    fi
+fi
 exec docker-entrypoint.sh "$@"

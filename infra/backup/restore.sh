@@ -4,17 +4,19 @@
 # In place of latest:
 #   '2027-01-31 14:05:00+02'   as it was at that moment. After it, or after latest, the number of a timeline if this asks for one.
 #   back before-restore-…      the data that an earlier restore put aside. Without a name: only undoes a restore that was cut off.
+#   back current               for data that someone put in its place by hand.
 # What is there now is only put aside, and comes back if this fails or is stopped. Nothing is deleted.
+# Whatever comes back begins a new timeline, with the highest number of all: see archive.pl.
 # MEDOVA_BACKUP=<label> takes an older backup, if the newest is damaged.
 set -euo pipefail
 
 tools=$(dirname "$0")
 home=${PGDATA%/*}
-state=$home/restore-in-progress # Only while the data is not whole. In it: where the data from before is.
+state=$home/restore-in-progress # Only while the data is not whole. In it: where the data from before is, and where that of "back" was.
 child=
 
 usage() {
-    echo "Usage: restore.sh latest [timeline] | '2027-01-31 14:05:00+02' [timeline] | back [before-restore-…]" >&2
+    echo "Usage: restore.sh latest [timeline] | '2027-01-31 14:05:00+02' [timeline] | back [before-restore-…|current]" >&2
     exit 1
 }
 (($# == 1 || $# == 2)) || usage
@@ -49,10 +51,10 @@ name() { # A name that is free.
     echo "$home/$1-$(date -u +%Y%m%dT%H%M%SZ)"
 }
 
-put_aside() {
+put_aside() { # with "back": where the data is that is to come in its place
     aside=
-    [[ ! -e $PGDATA ]] || aside=$(name before-restore)
-    echo "$aside" >"$state.new"
+    [[ ! -e $PGDATA || ${1:-} == "$PGDATA" ]] || aside=$(name before-restore)
+    printf '%s\n' "$aside" "${1:-}" >"$state.new"
     mv "$state.new" "$state"
     sync "$home"
     [[ -z $aside ]] || mv "$PGDATA" "$aside"
@@ -60,8 +62,13 @@ put_aside() {
 
 put_back() { # keep|delete: what to do with the part that was restored
     [[ -e $state ]] || return 0
-    local from
-    from=$(<"$state")
+    local from source
+    { read -r from && read -r source; } <"$state" || return 1
+    if [[ -n $source ]]; then # Data that was there before as well: never to be deleted.
+        [[ -e $source ]] || mv "$PGDATA" "$source" || return 1
+        rm -f "$source/recovery.signal"
+        [[ $source != "$PGDATA" ]] || { rm "$state"; return; }
+    fi
     if [[ -z $from || -e $from ]]; then
         if [[ -e $PGDATA ]]; then
             if [[ $1 == keep ]]; then mv "$PGDATA" "$(name cut-off-restore)" || return 1; else rm -rf "$PGDATA" || return 1; fi
@@ -95,6 +102,71 @@ undo() { # At every end but the good one, also by a signal.
     exit 1
 }
 
+# --- A server for the restore alone ------------------------------------------------------------------------------------------
+
+begin() { # In the background, because a signal would otherwise wait for its end. In a group of its own, to stop all of it.
+    setsid gosu postgres "$@" &
+    child=$!
+}
+query() { gosu postgres psql -qAtX -d postgres -c "$1" 2>/dev/null; }
+
+count() { # The new timeline must be higher than all, also than one that never reached the archive.
+    local all=("$home"/*/)
+    [[ -e ${all[0]} ]] || all=()
+    highest=$(gosu postgres "$tools/archive.pl" highest "${all[@]%/}")
+}
+
+# The server reads the archive here already, and not only when it is started: so a restore that does not get there is found while the
+# data from before can still come back. It sends nothing to the archive: until the end all of this can still be undone.
+run_alone() { # the timeline to follow, and more settings
+    log=$(mktemp)
+    echo "Reading the archive. This can take long."
+    begin postgres -c listen_addresses= -c hot_standby=off -c archive_mode=on -c archive_command= -c log_timezone=Etc/GMT-2 \
+        -c "recovery_target_timeline=$1" -c "restore_command=$tools/get.sh $1 $highest %f \"%p\"" "${@:2}" >"$log" 2>&1
+    until [[ $(query 'select pg_is_in_recovery()') == f ]]; do
+        if ! kill -0 "$child" 2>/dev/null; then
+            grep -E 'FATAL|PANIC|last completed transaction' "$log" >&2 || tail -n 5 "$log" >&2
+            if grep -q 'recovery ended before configured recovery target' "$log"; then
+                echo "The archive of timeline $1 ends before that moment, or a piece of it is missing. All that there is: restore.sh latest $1" >&2
+                echo "If the database had crashed and its disk is fine, its last minutes are only there: start it once, stop it, and try again." >&2
+            fi
+            exit 1
+        fi
+        sleep 0.3
+    done
+
+    # Is it what was asked for? The file with the history of the new timeline tells where the server left the old one.
+    new=$(query 'select substr(pg_walfile_name(pg_current_wal_insert_lsn()), 1, 8)')
+    read -r left at _ < <(tail -n 1 <(grep '^[0-9]' "$PGDATA/pg_wal/$new.history"))
+    [[ $left == "$1" ]] || { echo "The server went along timeline $left, not $1." >&2; exit 1; }
+    high=${at%/*} low=${at#*/}
+    reached=$((16#$high * 256 + 16#$low / 16777216))
+    last=$(sed -n 's/.*last completed transaction was at log time //p' "$log")
+
+    kill -INT "$child"
+    wait "$child"
+    child=
+}
+
+send() { # Into the archive, at once and not only when the database is started: another restore could come before that.
+    local file history
+    # From here on it is in use: not before, because one that is undone never was. PostgreSQL does not read the end of this line, and
+    # passes it on to every later history.
+    history=$(<"$PGDATA/pg_wal/$new.history")
+    echo "$history, in use since $(date +%s.%3N)" >"$PGDATA/pg_wal/$new.history"
+    for file in "$PGDATA"/pg_wal/archive_status/{*.history,*}.ready; do
+        [[ -e $file ]] || continue
+        gosu postgres pgbackrest --stanza=medova --log-level-console=off --log-level-stderr=error archive-push "$PGDATA/pg_wal/$(basename "$file" .ready)" || {
+            echo "WARNING: THE BACKUPS DO NOT KNOW OF THIS YET, for the reason above. Mend that, then start the database: it sends the rest"
+            echo "itself. Until /api/v1/ready says that wal_archiving is ok, do not delete anything in $home."
+            return
+        }
+        mv "$file" "${file%.ready}.done"
+    done
+}
+
+# --- What was cut off, and what was put aside --------------------------------------------------------------------------------
+
 if [[ -e $state ]]; then
     put_back keep || { echo "An earlier restore was cut off, and its data cannot be put back. Nothing was changed: see $home and $state." >&2; exit 1; }
     echo "An earlier restore was cut off. The data from before it is back in its place."
@@ -102,17 +174,30 @@ fi
 
 if [[ $1 == back ]]; then
     (($# == 2)) || list
-    [[ $2 =~ ^before-restore-[0-9TZ]+$ && -f $home/$2/PG_VERSION ]] || { echo "There is no $2. Without a name this lists what there is." >&2; exit 1; }
-    exec 6<"$home/$2"
+    if [[ $2 == current ]]; then
+        source=$PGDATA
+    else
+        [[ $2 =~ ^before-restore-[0-9TZ]+$ ]] || usage
+        source=$home/$2
+    fi
+    [[ -f $source/PG_VERSION ]] || { echo "There is no $2. Without a name this lists what there is." >&2; exit 1; }
+    exec 6<"$source"
     flock -n 6 || { echo "Someone is looking at $2 (look.sh). End that first." >&2; exit 1; }
+    own=$(gosu postgres "$tools/archive.pl" own "$source")
+    count
     trap undo EXIT
     trap 'exit 1' TERM HUP INT
-    put_aside
-    mv "$home/$2" "$PGDATA"
+    put_aside "$source"
+    [[ $source == "$PGDATA" ]] || mv "$source" "$PGDATA"
+    # To its own end, also if it had crashed, and from there on a new timeline. What it was once to be restored to counts no more.
+    # "always", or PostgreSQL would take it that the archive has all, and delete files that were never sent.
+    install -o postgres -g postgres -m 600 /dev/null "$PGDATA/recovery.signal"
+    run_alone "$own" -c archive_mode=always -c recovery_target= -c recovery_target_time= -c recovery_target_name= -c recovery_target_lsn= -c recovery_target_xid=
     trap - EXIT
     trap '' TERM HUP INT
     rm "$state"
-    echo "$2 is the database again.${aside:+ What was there is in ${aside##*/}.}"
+    send
+    echo "Restored: $2 is the database again.${aside:+ What was there is in ${aside##*/}.}"
     echo "Now start it, and make a new backup at once."
     exit 0
 fi
@@ -121,6 +206,7 @@ fi
 
 choice=$(gosu postgres "$tools/archive.pl" choose "$@")
 read -r backup timeline end <<<"$choice"
+count
 echo "From backup $backup along timeline $timeline."
 target=(--type=default)
 [[ $1 == latest ]] || target=(--type=time "--target=$1" --target-action=promote)
@@ -130,49 +216,16 @@ trap 'exit 1' TERM HUP INT
 put_aside
 install -d -o postgres -g postgres -m 700 "$PGDATA"
 
-begin() { # In the background, because a signal would otherwise wait for its end. In a group of its own, to stop all of it.
-    setsid gosu postgres "$@" &
-    child=$!
-}
 begin pgbackrest --stanza=medova "--set=$backup" "--target-timeline=$timeline" "${target[@]}" restore
 wait "$child"
 child=
 
-# The server reads the archive here already, and not only when it is started: so a restore that does not get there is found while the
-# data from before can still come back. It sends nothing to the archive: what waits is sent once the database is really started.
-log=$(mktemp)
-echo "Reading the archive. This can take long."
-begin postgres -c listen_addresses= -c hot_standby=off -c archive_mode=on -c archive_command= -c log_timezone=Etc/GMT-2 >"$log" 2>&1
-query() { gosu postgres psql -qAtX -d postgres -c "$1" 2>/dev/null; }
-until [[ $(query 'select pg_is_in_recovery()') == f ]]; do
-    if ! kill -0 "$child" 2>/dev/null; then
-        grep -E 'FATAL|PANIC|last completed transaction' "$log" >&2 || tail -n 5 "$log" >&2
-        if grep -q 'recovery ended before configured recovery target' "$log"; then
-            echo "The archive of timeline $timeline ends before that moment, or a piece of it is missing. All that there is: restore.sh latest $timeline" >&2
-        fi
-        exit 1
-    fi
-    sleep 0.3
-done
-
-# Is it what was asked for? The file with the history of the new timeline tells where the server left the old one.
-new=$(query 'select substr(pg_walfile_name(pg_current_wal_insert_lsn()), 1, 8)')
-read -r left at _ < <(tail -n 1 <(grep '^[0-9]' "$PGDATA/pg_wal/$new.history"))
-[[ $left == "$timeline" ]] || { echo "The server went along timeline $left, not $timeline." >&2; exit 1; }
-high=${at%/*} low=${at#*/}
-reached=$((16#$high * 256 + 16#$low / 16777216))
-last=$(sed -n 's/.*last completed transaction was at log time //p' "$log")
-
-kill -INT "$child"
-wait "$child"
-child=
+run_alone "$timeline"
 
 trap - EXIT
 trap '' TERM HUP INT
 rm "$state"
-# At once, and not only when the database is started: another restore before that would give its own timeline the same number.
-gosu postgres pgbackrest --stanza=medova --log-level-console=off archive-push "$PGDATA/pg_wal/$new.history" ||
-    echo "WARNING: the new timeline cannot be written into the archive. Start the database before any other restore."
+send
 echo "Restored. The last change in it is from ${last:-before the backup}. Now start the database: medova up -d --wait db"
 [[ -z $aside ]] || echo "The data from before is in ${aside##*/}. Do not delete it yet: see the runbook."
 if [[ $1 == latest ]] && ((reached < end)); then
