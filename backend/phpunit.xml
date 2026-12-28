@@ -13,8 +13,23 @@
         <testsuite name="Unit">
             <directory>tests/Unit</directory>
         </testsuite>
-        <testsuite name="Feature">
+        <testsuite name="Accounts">
+            <directory>tests/Feature/Accounts</directory>
+        </testsuite>
+        <testsuite name="Organizations">
+            <directory>tests/Feature/Organizations</directory>
+            <directory>tests/Feature/Platform</directory>
+        </testsuite>
+        <testsuite name="Records">
+            <directory>tests/Feature/Records</directory>
+        </testsuite>
+        <!-- Whatever is not above, so that no new directory is left out. -->
+        <testsuite name="General">
             <directory>tests/Feature</directory>
+            <exclude>tests/Feature/Accounts</exclude>
+            <exclude>tests/Feature/Organizations</exclude>
+            <exclude>tests/Feature/Platform</exclude>
+            <exclude>tests/Feature/Records</exclude>
         </testsuite>
     </testsuites>
     <source>

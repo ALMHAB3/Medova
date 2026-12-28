@@ -48,6 +48,18 @@ vendor/bin/pint --test
 php artisan test
 ```
 
+All tests take about two minutes. While you work, run the part that you change, one part at a time, because they share the database `medova_test`:
+
+```sh
+php artisan test --testsuite=Accounts
+php artisan test --testsuite=Organizations    # with Platform
+php artisan test --testsuite=Records
+php artisan test --testsuite=General          # everything else, also the rules for the whole catalog
+php artisan test --testsuite=Unit
+```
+
+`php artisan test --parallel` does not work here: every process would need its own database, and only the superuser can make one with the right roles.
+
 ## Databases and roles
 
 | Name | Use |
