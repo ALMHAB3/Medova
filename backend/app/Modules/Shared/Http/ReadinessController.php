@@ -29,13 +29,17 @@ final class ReadinessController
         'queue_age_seconds' => 5 * 60, // A code by which someone recovers an account is good for ten.
     ];
 
-    private const PROXY_HEADERS = ['Forwarded', 'Via', 'X-Forwarded-For', 'X-Forwarded-Host', 'X-Forwarded-Proto', 'X-Forwarded-Port', 'X-Real-IP'];
+    /** By which a proxy shows itself, in lower case. */
+    private const PROXY_HEADERS = '/^(forwarded|via|x-forwarded.*|x-original-forwarded-for|x-real-ip|x-client-ip|cf-connecting-ip|true-client-ip)$/';
+
+    /** With so many jobs waiting it is late, however old they are. */
+    private const MOST_WAITING = 5000;
 
     public function __invoke(Request $request): JsonResponse
     {
         // The address of the connection, whatever a header says. Behind a proxy on this server everyone has that address too, so
         // whatever went through a proxy is refused.
-        if (! in_array($request->server('REMOTE_ADDR'), ['127.0.0.1', '::1'], true) || array_filter(self::PROXY_HEADERS, $request->headers->has(...))) {
+        if (! in_array($request->server('REMOTE_ADDR'), ['127.0.0.1', '::1', '::ffff:127.0.0.1'], true) || preg_grep(self::PROXY_HEADERS, $request->headers->keys())) {
             abort(404);
         }
 
@@ -82,8 +86,17 @@ final class ReadinessController
         $now = now()->getTimestamp();
 
         // The oldest that nobody has tried yet. One that is tried again says when it was made, not since when it waits again.
-        $waiting = array_filter(array_map(fn (string $job) => json_decode($job), $redis->lrange($name, 0, 99)), fn (object $job) => $job->attempts === 0);
-        $since = [$now, ...array_column(array_slice($waiting, 0, 1), 'createdAt')];
+        $since = [$now];
+        for ($at = 0; $jobs = $redis->lrange($name, $at, $at + 499); $at += 500) {
+            if ($at >= self::MOST_WAITING) {
+                return PHP_INT_MAX;
+            }
+            $waiting = array_filter(array_map(fn (string $job) => json_decode($job), $jobs), fn (object $job) => $job->attempts === 0);
+            if ($waiting !== []) {
+                $since[] = reset($waiting)->createdAt;
+                break;
+            }
+        }
 
         // For later, or taken by a worker: each with the time when it is to be tried (again). Only a worker looks after that.
         foreach (["$name:delayed", "$name:reserved"] as $set) {
@@ -97,7 +110,7 @@ final class ReadinessController
      * What $measure finds is known only if $dependency answers: otherwise that alone has failed.
      *
      * @param  list<string>  $names
-     * @param  Closure(): array<string, int|bool|null>  $measure  a number is an age, null means never
+     * @param  Closure(): array<string, int|bool|null>  $measure  a number is an age, null means never, and below zero a clock was put back
      * @return array<string, string>
      */
     private function measure(string $dependency, array $names, Closure $measure): array
@@ -109,7 +122,7 @@ final class ReadinessController
 
             return [$dependency => 'failed'] + array_fill_keys($names, 'unknown');
         }
-        $isWell = fn (string $name) => is_bool($found[$name]) ? $found[$name] : $found[$name] !== null && $found[$name] <= self::OLDEST[$name];
+        $isWell = fn (string $name) => is_bool($found[$name]) ? $found[$name] : $found[$name] !== null && $found[$name] >= 0 && $found[$name] <= self::OLDEST[$name];
 
         return [$dependency => 'ok'] + array_combine($names, array_map(fn (string $name) => $isWell($name) ? 'ok' : 'failed', $names));
     }

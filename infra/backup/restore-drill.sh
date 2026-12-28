@@ -66,7 +66,7 @@ finish() {
         "${compose[@]}" logs --no-log-prefix --tail 25 db >&2 2>/dev/null || true
         tail -n 25 "$work"/*.log >&2 2>/dev/null || true
     fi
-    [[ -z $stranger ]] || docker rm "$stranger" >/dev/null
+    [[ -z $stranger ]] || docker rm -v "$stranger" >/dev/null
     clear_away || result=1
     docker image rm "$project-db" >/dev/null 2>&1 || true
     rm -rf "$work"
@@ -94,7 +94,15 @@ sql() { "${compose[@]}" exec -T -u postgres db psql -qAtX -v ON_ERROR_STOP=1 -d 
 artisan() { php backend/artisan "$@" 2>>"$work/application.log"; }
 data() { php infra/backup/drill-data.php "$@" 2>>"$work/application.log"; }
 backup() { "${compose[@]}" exec -T -u postgres db /opt/medova-backup/backup.sh; }
-restore() { "${compose[@]}" run --rm --no-deps "${@:2}" db /opt/medova-backup/restore.sh "$1"; }
+options=() # More for the container of a restore.
+tool() { "${compose[@]}" run -T --rm --no-deps ${options[@]+"${options[@]}"} db "/opt/medova-backup/$1" "${@:2}"; }
+restore() { tool restore.sh "$@"; }
+choose() { "${compose[@]}" exec -T -u postgres db /opt/medova-backup/archive.pl choose "$@"; }
+gaps() { "${compose[@]}" exec -T -u postgres db /opt/medova-backup/archive.pl gaps; }
+stop() { "${compose[@]}" stop db 2>/dev/null; }
+in_backups() { "${compose[@]}" exec -T -u postgres -w /var/lib/pgbackrest db bash -euo pipefail -c "$1" bash "${@:2}"; }
+now() { sql <<<"select to_char(clock_timestamp() at time zone 'utc', 'YYYY-MM-DD HH24:MI:SS.US') || '+00'"; }
+aside() { restore back 2>/dev/null | grep -o 'before-restore-.*' | tail -1; } # The data that was put aside last.
 seconds() { awk "BEGIN { printf \"%.1f\", $(date +%s.%N) - $1 }"; }
 
 ports() { # Docker chooses them anew at every start.
@@ -202,21 +210,30 @@ artisan audit:flag
 
 say "Backup"
 begin=$(date +%s.%N)
-backup
+backup | tee "$work/backup.txt"
 backup_time=$(seconds "$begin")
+grep -q -- '--repo1-retention-full=14 --repo1-retention-full-type=time' "$work/backup.txt" || die "The backups are not kept for 14 days."
+[[ $(sql <<<'show archive_timeout') == 5min ]] || die "Changes wait longer than five minutes."
 serve || die "The application does not start."
 check_ready || die "Not ready before anything has happened."
 
+sleep 1.5 # Moments and backups are told apart by the second.
 kept=$(data mark kept)
 artisan audit:export
 fingerprint >"$work/before-mistake"
-moment=$(sql <<<"select to_char(clock_timestamp() at time zone 'utc', 'YYYY-MM-DD HH24:MI:SS.US') || '+00'")
+moment=$(now)
 sleep 1
 data lose "$kept"
 data mark later >/dev/null
+number=$(data later)
 artisan audit:export
+fingerprint >"$work/after-mistake"
+later_moment=$(now)
+sleep 1
+data mark latest >/dev/null
 fingerprint >"$work/end"
 archived || die "The changes do not reach the archive."
+given_up=$file
 
 # --- Everything is lost ------------------------------------------------------------------------------------------------------
 
@@ -238,7 +255,7 @@ echo "All of it is back, and the application works with an empty Redis."
 
 say "Back to the moment before the mistake: $moment"
 artisan queue:clear redis --force >/dev/null
-"${compose[@]}" stop db 2>/dev/null
+stop
 begin=$(date +%s.%N)
 restore "$moment"
 start || die "The database does not start at an earlier moment."
@@ -252,14 +269,75 @@ mv "$work/audit-archive/0000000003_"* "$work/audit-from-after/"
 artisan audit:verify || die "The audit does not fit its archive."
 check_application || die "The application does not work with the earlier database."
 echo "The deleted person is back, and the later one is not there."
+tool look.sh "$(aside)" "$moment" >"$work/later" 2>"$work/look.log" || die "The data that was put aside cannot be opened."
+for part in "$number |" 'مادة لاحقة' REMOVED withdrawn drill_later; do
+    grep -qF "$part" "$work/later" || die "It does not show what came after the moment: $part"
+done
+! grep -q 'drill_kept\|مادة المثال' "$work/later" || die "It shows what was there before the moment."
 
 say "A new backup, because the older ones belong to a past that ended otherwise"
 backup | tail -1
 
+say "That was too early, so a later moment: $later_moment"
+sql <<<'delete from app.known_devices' # A change after the restore, where PostgreSQL alone would have stopped.
+archived || die "The changes do not reach the archive."
+stop
+restore latest # Never started, and then not wanted: the next one must not take the number of its timeline.
+unwanted=$(aside)
+restore "$later_moment"
+start || die "The database does not start at a second moment."
+[[ $(choose latest 2>/dev/null | cut -d ' ' -f 2) == 5 ]] || die "Two restores have the same timeline."
+check_database "$work/after-mistake" || die "The database is not as it was at the later moment."
+
+say "That was wrong as well, so the data from before both, a backup, and then its end"
+stop
+sleep 1.5
+between=$(date -u +%FT%TZ | tr TZ ' +')00
+sleep 1.5
+restore back "$unwanted"
+start || die "The data from before does not start."
+data mark returned >/dev/null
+backup | tail -1
+fingerprint >"$work/end"
+archived || die "The changes do not reach the archive."
+must_fail "a moment that could be on two timelines" "Which one do you mean" choose "$between"
+must_fail "a timeline that was not in use at the moment" "was not in use at that moment" choose "$moment" 2
+must_fail "a timeline that does not exist" "There is no timeline 99" choose latest 99
+stop
+restore latest
+start || die "The end of a timeline that is not the newest does not start."
+check_database "$work/end" || die "This is not the end of the timeline that was last in use."
+
+say "Back to before the newest backup, and then the end without a backup in between"
+stop
+restore "$moment"
+start || die "The database does not start at an earlier moment."
+check_database "$work/before-mistake" || die "The database is not as it was before the mistake."
+data mark unsaved >/dev/null
+fingerprint >"$work/end"
+archived || die "The changes do not reach the archive."
+stop
+restore latest
+start || die "Without a backup of its own the timeline cannot be restored."
+check_database "$work/end" || die "This is not the end of that timeline."
+backup | tail -1
+check_application || die "The application does not work after several restores."
+# What only the next restore would find out: the first file of the present timeline, and the file with its history.
+present=$(choose latest | cut -d ' ' -f 2)
+present=$(printf '%08X' "$present")
+first=$(in_backups "ls archive/medova/18-1/${present}00000000 | grep zst | head -1")
+in_backups "mv archive/medova/18-1/${present}00000000/$first /tmp/part"
+must_fail "a missing first file of a timeline" "$present" gaps
+in_backups "mv /tmp/part archive/medova/18-1/${present}00000000/$first"
+in_backups "rm archive/medova/18-1/$present.history"
+must_fail "a missing history of a timeline" "$present.history is missing" gaps
+in_backups "pgbackrest --stanza=medova --log-level-console=off archive-push \"\$PGDATA/pg_wal/$present.history\"" # As in the runbook.
+in_backups "rm archive/medova/18-1/*/$given_up-*"
+gaps >/dev/null || die "A piece of a past that was given up counts as a gap."
+
 # --- Broken on purpose -------------------------------------------------------------------------------------------------------
 
 say "Would anyone notice?"
-in_backups() { "${compose[@]}" exec -T -u postgres -w /var/lib/pgbackrest db bash -euo pipefail -c "$1" bash "${@:2}"; }
 status() { sql <<<'select covers from app.backup_status'; }
 wait_for_archive() { # t|f
     for _ in {1..400}; do
@@ -268,13 +346,14 @@ wait_for_archive() { # t|f
     done
     return 1
 }
+log_of_database() { "${compose[@]}" logs --no-log-prefix --tail 3 db; return 1; }
 other_key() { APP_KEY=base64:$(openssl rand -base64 32) check_database "$work/end"; }
 
 stranger=$(docker create redis:8)
 unlabelled() { remove container "$stranger"; }
 must_fail "a container without the label" "REFUSED" unlabelled
 docker inspect "$stranger" >/dev/null || die "The container without the label is gone."
-docker rm "$stranger" >/dev/null
+docker rm -v "$stranger" >/dev/null
 stranger=
 
 artisan audit:export # Goes on after the restore.
@@ -284,6 +363,22 @@ artisan audit:verify || die "The audit does not go on after a restore."
 fingerprint >"$work/end"
 archived || die "The changes do not reach the archive."
 last=$(status)
+
+hang() { # The archiver, by its number: STOP or CONT.
+    "${compose[@]}" exec -T -u postgres db kill -s "$1" "$(sql <<<"select pid from pg_stat_activity where backend_type = 'archiver'")"
+}
+hang STOP
+sql <<<"select pg_logical_emit_message(true, 'drill', ''), pg_switch_wal()" >/dev/null
+check_ready || die "A file that has only just begun to wait counts as a fault."
+"${compose[@]}" exec -T -u postgres db bash -c 'touch -d "11 minutes ago" "$PGDATA"/pg_wal/archive_status/*.ready'
+must_fail "an archive that hangs, in /ready" '"wal_archiving":"failed"' check_ready
+hang CONT
+wait_for_archive t || die "The archive does not go on after it was held up."
+
+"${compose[@]}" exec -T -d -u postgres db flock /tmp/medova-backup.lock sleep 3
+sleep 1
+must_fail "two backups at once" "Another backup is at work" backup
+sleep 3
 
 in_backups 'mv archive away'
 sql <<<"select pg_logical_emit_message(true, 'drill', ''), pg_switch_wal()" >/dev/null
@@ -298,28 +393,68 @@ must_fail "a damaged backup, in the next backup" "missing or damaged" backup
 in_backups 'cp /tmp/good "$(cat /tmp/where)"; piece=$(ls archive/medova/18-1/*/* | grep zst | tail -2 | head -1); echo "$piece" >/tmp/where; mv "$piece" /tmp/piece'
 must_fail "a missing piece of the archive, in the next backup" "Changes are missing in the archive" backup
 in_backups 'mv /tmp/piece "$(cat /tmp/where)"'
+sql <<<"\\connect postgres
+create table drill_page as select n from generate_series(1, 1000) n; checkpoint"
+"${compose[@]}" exec -T -u postgres db bash -euc 'page=$PGDATA/$(psql -qAtX -d postgres -c "select pg_relation_filepath('"'drill_page'"')"); printf broken | dd of="$page" bs=1 seek=9000 conv=notrunc status=none'
+last_good=$(choose latest)
+must_fail "a damaged page of the database, in the backup" "has damaged pages" backup
+[[ $(choose latest) == "${last_good% *}"* ]] || die "A backup with damaged pages would be restored."
+sql <<<"\\connect postgres
+drop table drill_page"
 [[ $(status) == "$last" ]] || die "A backup with a fault counts as a good one."
 backup >/dev/null || die "All is repaired, and still there is no backup."
 [[ $(status) > "$last" ]] || die "The database did not learn of the good backup."
 
 must_fail "a restore over a running database" "is running" restore latest
 fingerprint >"$work/end"
-"${compose[@]}" stop db 2>/dev/null
-must_fail "the wrong key for the backups" "FAILED: nothing was restored" restore latest -e PGBACKREST_REPO1_CIPHER_PASS=wrong
+stop
+must_fail "a restore over a database that is only starting" "is running, or starting" tool ../../bin/env bash -c 'printf "#!/bin/sh\nexit 1" >/usr/local/bin/pg_isready && chmod +x /usr/local/bin/pg_isready && /opt/medova-backup/restore.sh latest'
+must_fail "a moment without its zone" "with its zone" restore '2027-01-31 14:05:00'
+options=(-e PGBACKREST_REPO1_CIPHER_PASS=wrong)
+must_fail "the wrong key for the backups" "Is this their key" restore latest
+options=()
+cut_off() { # signal: in the middle of writing. Prints the last that the restore said.
+    local id
+    id=$("${compose[@]}" run -d --no-deps db /opt/medova-backup/restore.sh latest 2>/dev/null)
+    until [[ $(docker logs "$id" 2>&1) == *'restore backup set'* ]]; do sleep 0.05; done
+    docker kill -s "$1" "$id" >/dev/null
+    docker wait "$id" >/dev/null
+    docker logs "$id" 2>&1 | tail -1
+    remove container "$id"
+    return 1
+}
+must_fail "a restore that is stopped" "the data is as it was before" cut_off TERM
+must_fail "a restore whose window is closed" "the data is as it was before" cut_off HUP
+must_fail "a restore that is killed" "" cut_off KILL
+must_fail "a database after such a restore" "" start
+must_fail "a database after such a restore, by its log" "a restore was cut off" log_of_database
+[[ $(restore back) == *'The data from before it is back'* ]] || die "After a restore that was killed the data does not come back."
+start || die "After restores that were cut off, the old data does not work."
+check_database "$work/end" || die "After restores that were cut off, the old data is not as it was."
+stop
 # The server is stopped, so another container breaks and mends the files.
 repository() { "${compose[@]}" run --rm --no-deps -u postgres -w /var/lib/pgbackrest db bash -euo pipefail -c "$1" 2>/dev/null; }
 repository 'printf broken | dd of=backup/medova/latest/bundle/1 bs=1 seek=60000 conv=notrunc status=none'
 must_fail "a damaged backup, in the restore" "FAILED: nothing was restored" restore latest
-start || die "After a restore that failed, the old data does not work."
-check_database "$work/end" || die "After a restore that failed, the old data is not as it was."
+options=(-e "MEDOVA_BACKUP=$(repository 'ls backup/medova | grep "F$" | tail -3 | head -1')") # The one between them has the damaged page.
+restore latest >"$work/restore.log" 2>&1 || die "The backup before a damaged one does not help."
+options=()
+start || die "The database does not start from an older backup."
+check_database "$work/end" || die "From an older backup it is not the same database."
 
 backup >/dev/null 2>&1 || true # A good one, though the damaged one is still there.
 data mark lost >/dev/null
 fingerprint >"$work/end"
 archived || die "The changes do not reach the archive."
-"${compose[@]}" stop db 2>/dev/null
+before_last=$file
+data mark also_lost >/dev/null
+archived || die "The changes do not reach the archive."
+stop
+repository "rm archive/medova/18-1/*/$before_last-*"
+must_fail "a missing piece of the archive, in the restore" "NOT EVERYTHING IS HERE" restore latest
+restore back "$(aside)" >/dev/null 2>&1
 repository "rm archive/medova/18-1/*/$file-*"
-restore latest >/dev/null 2>&1 || die "Without the end of the archive nothing can be restored."
+restore latest >"$work/restore.log" 2>&1 || die "Without the end of the archive nothing can be restored."
 start || die "Without the end of the archive the database does not start."
 must_fail "a missing end of the archive, by the rows" "rows users" check_database "$work/end"
 fingerprint >"$work/end"

@@ -24,14 +24,19 @@ return new class extends Migration
                 language sql stable security definer set search_path = pg_catalog, app, pg_temp
                 as $$ select extract(epoch from clock_timestamp() - covers)::integer from app.backup_status $$;
 
-            -- Whether changes reach the archive as they are made. False if it is off, or if the last try failed: PostgreSQL then keeps
-            -- the files and tries again without end, until the disk is full.
+            -- Whether changes reach the archive as they are made. False if it is off, if the last try failed, or if a file has been
+            -- waiting for ten minutes because the try hangs: PostgreSQL then keeps the files until the disk is full. Where nothing
+            -- changes no file waits. The grant for the list of files is in infra/postgres/database.sql.
             create or replace function app.wal_archiving() returns boolean
-                language sql stable security definer set search_path = pg_catalog, app, pg_temp
+                language plpgsql stable security definer set search_path = pg_catalog, app, pg_temp
                 as $$
-                    select current_setting('archive_command') not in ('', '(disabled)')
-                        and coalesce(last_failed_time, '-infinity') <= coalesce(last_archived_time, '-infinity') from pg_stat_archiver
-                $$;
+                begin
+                    return current_setting('archive_command') not in ('', '(disabled)')
+                        and (select coalesce(last_failed_time, '-infinity') <= coalesce(last_archived_time, '-infinity') from pg_stat_archiver)
+                        and not exists (select from pg_ls_archive_statusdir() where name like '%.ready' and modification < clock_timestamp() - interval '10 minutes');
+                exception when insufficient_privilege then
+                    return false; -- A database from before the grant. Nobody can tell, so all is not well.
+                end $$;
 
             revoke execute on function app.backup_age(), app.wal_archiving() from public;
             grant execute on function app.backup_age(), app.wal_archiving() to medova_app;

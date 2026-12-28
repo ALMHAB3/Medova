@@ -166,6 +166,46 @@ class ReadinessTest extends TestCase
         $this->assertNotReady(['queue_age_seconds']);
     }
 
+    public function test_a_job_behind_many_that_are_tried_again_is_found(): void
+    {
+        $queue = Queue::connection('redis');
+        $again = json_encode(['attempts' => 1, 'createdAt' => now()->getTimestamp()]);
+        Redis::rpush($queue->getQueue(null), ...array_fill(0, 1200, $again));
+        $this->ready()->assertOk();
+
+        $queue->push(new ProbeJob('behind them'));
+        $this->travel(6)->minutes();
+        $this->assertNotReady(['queue_age_seconds']);
+    }
+
+    /** So many that nobody looks further: they are late themselves. */
+    public function test_a_queue_full_of_jobs_that_are_tried_again_is_named(): void
+    {
+        $queue = Queue::connection('redis');
+        Redis::rpush($queue->getQueue(null), ...array_fill(0, 5001, json_encode(['attempts' => 1, 'createdAt' => now()->getTimestamp()])));
+
+        $this->assertNotReady(['queue_age_seconds']);
+    }
+
+    /** A clock that was put back must not hide for days that nothing runs. */
+    public function test_what_is_said_to_be_in_the_future_is_not_well(): void
+    {
+        $this->backup('-1 hour');
+        $this->owner()->update("update audit_progress set done_at = now() + interval '1 hour'");
+        Redis::zadd(Queue::connection('redis')->getQueue(null).':reserved', now()->addHour()->getTimestamp(), '{}'); // This one is as it should be.
+
+        $this->assertNotReady(['last_backup_age_seconds', 'last_audit_export_age_seconds', 'last_audit_flag_age_seconds']);
+    }
+
+    public function test_a_database_that_makes_it_wait_is_named_in_time(): void
+    {
+        $this->owner()->transaction(function () {
+            $this->owner()->statement('lock table backup_status in access exclusive mode');
+
+            $this->assertNotReady(['database'], self::FROM_DATABASE);
+        });
+    }
+
     #[DataProvider('strangers')]
     public function test_only_the_server_itself_gets_an_answer(array $server): void
     {
@@ -184,12 +224,26 @@ class ReadinessTest extends TestCase
             'X-Real-IP' => [['HTTP_X_REAL_IP' => '192.0.2.1']],
             'only the protocol' => [['HTTP_X_FORWARDED_PROTO' => 'https']],
             'Via' => [['HTTP_VIA' => '1.1 proxy']],
+            'X-Forwarded-Host' => [['HTTP_X_FORWARDED_HOST' => 'medova.example']],
+            'X-Forwarded-Port' => [['HTTP_X_FORWARDED_PORT' => '443']],
+            'another X-Forwarded' => [['HTTP_X_FORWARDED_SERVER' => 'proxy']],
+            'X-Client-IP' => [['HTTP_X_CLIENT_IP' => '192.0.2.1']],
+            'CF-Connecting-IP' => [['HTTP_CF_CONNECTING_IP' => '192.0.2.1']],
+            'True-Client-IP' => [['HTTP_TRUE_CLIENT_IP' => '192.0.2.1']],
+            'X-Original-Forwarded-For' => [['HTTP_X_ORIGINAL_FORWARDED_FOR' => '192.0.2.1']],
         ];
     }
 
-    public function test_the_other_loopback_address_is_this_server_too(): void
+    #[DataProvider('loopback')]
+    public function test_every_form_of_the_loopback_address_is_this_server(string $address): void
     {
-        $this->withServerVariables(['REMOTE_ADDR' => '::1'])->getJson('/api/v1/ready')->assertOk();
+        $this->withServerVariables(['REMOTE_ADDR' => $address])->getJson('/api/v1/ready')->assertOk();
+    }
+
+    /** @return list<array{string}> */
+    public static function loopback(): array
+    {
+        return [['127.0.0.1'], ['::1'], ['::ffff:127.0.0.1']];
     }
 
     /** Whoever asks every few seconds is never told to wait, and changes nothing. */

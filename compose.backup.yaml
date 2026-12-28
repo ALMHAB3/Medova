@@ -4,6 +4,7 @@
 services:
   db:
     command:
+      - /opt/medova-backup/start.sh # Not while a restore is at work.
       - postgres
       - -c
       - log_error_verbosity=terse

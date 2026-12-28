@@ -5,8 +5,7 @@ on:
     paths:
       - infra/**
       - compose*.yaml
-      - backend/database/migrations/**
-      - backend/app/Modules/Shared/**
+      - backend/** # The application must work with the restored database, whatever has changed in it.
       - .github/workflows/restore-drill.yml
   # Every Monday, on the default branch only: PostgreSQL and pgBackRest get new versions without a change here.
   schedule:

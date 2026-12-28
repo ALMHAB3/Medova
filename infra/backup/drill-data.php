@@ -57,6 +57,18 @@ $people = new class
         $this->owner()->delete('delete from users where id = ?', [$id]);
     }
 
+    /** What people do after the mistake, and what look.sh has to show of it: a new patient, allergies, a consent and someone who leaves. */
+    public function later(): void
+    {
+        Closure::bind(fn () => self::$people = 100, null, Actors::class)(); // It counts from 1 again, and those names are taken.
+        $patient = Actors::patient();
+        $id = $this->patientId($patient);
+        Actor::run($patient->id, null, fn () => $this->allergy($id, 'مادة لاحقة'));
+        $this->owner()->update('update consents set revoked_at = now()');
+        $this->owner()->update("update staff_memberships set ended_at = now() where role = 'doctor'");
+        echo $this->owner()->scalar('select file_number from patients where id = ?', [$id]), "\n";
+    }
+
     /** With the key of the application, what it encrypted can be read again. */
     public function decrypt(): void
     {

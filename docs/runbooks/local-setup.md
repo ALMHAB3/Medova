@@ -108,9 +108,13 @@ A setup from before the role `medova_audit` gets the role, the passwords, the ke
 
 Locally there are none, so `curl http://127.0.0.1:8000/api/v1/ready` says 503 with `wal_archiving` and `last_backup_age_seconds` failed: that is right. Backups, restoring and what `/ready` means are in [backup-restore.md](backup-restore.md) (Arabic).
 
-`infra/backup/restore-drill.sh` proves that a lost database comes back. It makes a server of its own, needs about two minutes, and leaves `medova-foundation` alone. Run it after a change in `infra/` or the migrations; GitHub does too. If your machine builds images only through a proxy, name a Compose file with your build settings in `MEDOVA_DRILL_COMPOSE`.
+`infra/backup/restore-drill.sh` proves that a lost database comes back. It makes a server of its own, needs about three minutes, and leaves `medova-foundation` alone. Run it after a change in `infra/` or the migrations; GitHub does too. If your machine builds images only through a proxy, name a Compose file with your build settings in `MEDOVA_DRILL_COMPOSE`.
 
-The image has pgBackRest since then: `docker compose build db` renews an older one, and no data is lost.
+The image has pgBackRest since then: `docker compose build db` renews an older one, and no data is lost. A database from before 2026-12-28 also needs this once, or `wal_archiving` stays failed even with an archive:
+
+```sh
+docker compose exec -T -u postgres db psql -d medova -c 'grant execute on function pg_ls_archive_statusdir() to medova_owner'
+```
 
 ## Start again from empty
 
