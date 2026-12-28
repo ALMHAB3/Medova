@@ -17,7 +17,7 @@
 | 7 | الموظفون والعزل | كل مؤسسة ترى بياناتها فقط |
 | 8 | الموافقات | طلب الطبيب وموافقة المريض 24 ساعة |
 | 9 | باب الملف الصحي | الحساسية أول معلومة طبية خلف الباب |
-| 10 | مراقبة الاطلاع | تنبيه عند اطلاع غير معتاد |
+| 10 | مراقبة الاطلاع | تنبيه عند اطلاع غير معتاد، ونسخة مشفرة من سجل الاطلاع |
 | 11 | النسخ الاحتياطي والاستعادة | استعادة مجرّبة فعلًا |
 | 12 | مصفوفة الصلاحيات ودليل الحوادث | كل دور مُختبر ضد كل سجل |
 
@@ -48,7 +48,7 @@
 - API prefix `/api/v1`. JSON errors: `{"error":{"code":"snake_case","message":"<Arabic>"}}`. Validation errors (422 `validation_failed`) also carry `error.fields`, a map from field name to a list of Arabic messages; no other error has it. No stack traces, SQL or identifiers in messages.
 - All ids are UUIDv7 from `uuidv7()`. All times `timestamptz`, stored in UTC.
 - Rates are integers in basis points (`1..10000`). There is no default rate anywhere, including seeders and factories: tests pass one explicitly.
-- Database roles: `medova_owner` runs migrations; `medova_app` runs the application, owns nothing, has `NOBYPASSRLS`.
+- Database roles: `medova_owner` runs migrations; `medova_app` runs the application, owns nothing, has `NOBYPASSRLS`; `medova_audit` copies and watches the audit, through its own functions only (Task 10).
 - One person who is both patient and staff has two separate accounts, which may share a phone or email. A token is good for its own kind only: every signed-in route sits in a `Route::group(['accounts' => [...]])` that names the kinds it takes, and one that names none answers 404 to everyone. `/me*` is for patients, `/admin/*` and `/organization/*` for staff, and what both may do to their own account is under `/auth/*`.
 - Every `SECURITY DEFINER` function sets `search_path = pg_catalog, app, pg_temp` and revokes `EXECUTE` from `PUBLIC`.
 - Every table holding patient or institution data has `ENABLE` and `FORCE ROW LEVEL SECURITY`. An access outside policy returns 404, not 403.
@@ -370,24 +370,44 @@ Also: `test_no_public_route_creates_an_organization`; `test_support_and_finance_
 
 ### Task 10: Audit copy and unusual-access alerts
 
-**Files:** Create `Shared/Console/{ExportAuditCommand,FlagUnusualAccessCommand}.php`, migration `create_audit_export_and_alerts`. Test: `tests/Feature/Shared/AuditMonitoringTest.php`.
+**Files:** Create `Shared/{AuditArchive,AuditArchiveError,AuditDatabase}.php`, `Shared/Console/{ExportAuditCommand,FlagUnusualAccessCommand,VerifyAuditCommand}.php`, `Platform/{SecurityAlert,SecurityAlertController}.php`, migration `create_audit_export_and_alerts`, `infra/postgres/audit-role.sql`, `infra/add-audit-role.sh`, `tests/Support/WritesAudit.php`. Test: `tests/Feature/Shared/{AuditExportTest,UnusualAccessTest}.php`.
 
-**Interfaces — Produces:** `php artisan audit:export` every 15 minutes, `php artisan audit:flag` every 5 minutes; disk `audit-archive`; `security_alerts(id, kind, actor_user_id, organization_id, window_start, count, seen_by, seen_at)`; `GET /admin/security-alerts`, `POST /admin/security-alerts/{id}/seen`; config `medova.audit.patients_per_hour = 30`.
+**Interfaces — Produces:**
+- `php artisan audit:export` every 15 minutes, `audit:flag` every 5 minutes, `audit:verify` every week and by hand. Each ends with 0, or with an error and another code. A failure is in the log (`Scheduled command failed`), without personal data.
+- Database role `medova_audit` (connection `pgsql_audit`, password `DB_AUDIT_PASSWORD`): it reads no table and has only the functions of these commands, which `medova_app` does not have.
+- Disk `audit-archive` (`AUDIT_ARCHIVE_PATH`, an absolute path outside the application) and `AUDIT_ARCHIVE_KEY`, with `AUDIT_ARCHIVE_PREVIOUS_KEYS` to read older files. Config `medova.audit.{patients_per_hour = 30, refusals_per_hour = 10, batch = 5000}`.
+- `audit_logs.transaction_id`; `audit_progress`, one row for each of the two tasks; `security_alerts(id, kind, actor_user_id, actor_name, organization_id, organization_names, window_start, last_at, count, raised_at, seen_by, seen_at)`; `kind in ('many_patients','many_refusals')`.
+- `GET /admin/security-alerts?before=` → `{"alerts":[{"id","kind","person":{"id","name"},"organizations","count","window_start","last_at","seen_at","seen_by"}],"next"}`; `POST /admin/security-alerts/{id}/seen` → 204, also if someone has seen it before; 422 `own_alert`.
+- SQL `app.audit_ages()` → `export_seconds`, `flag_seconds`, for `medova_app` (Task 11): the time since the command last had nothing left to do, or since the oldest entry that waits, if that is longer; null if it has never finished.
 
-- [ ] **Step 1: Write failing tests:** `test_31_distinct_patients_in_an_hour_raise_one_alert` and 30 raise none; `test_31_reads_of_one_patient_raise_none`; `test_10_denied_reads_in_an_hour_raise_an_alert`; `test_export_resumes_without_gap_or_duplicate_after_a_failed_run`; `test_entry_of_a_transaction_held_open_during_an_export_is_in_a_later_one` (a later entry that commits first is also exported exactly once); `test_exported_file_is_encrypted_and_has_a_checksum`; `test_alert_contains_no_patient_identity`; `test_support_cannot_see_alerts`.
+**Rules:**
+- An ordinary request runs as `medova_app`, so functions that read the audit are granted to `medova_audit` only. In production only the scheduler has its password and the archive key.
+- What is ready to be read is decided in one place, `app.next_audit_entries`: entries in the order of `(transaction_id, id)` below `pg_snapshot_xmin(pg_current_snapshot())`, read in the same statement. So an entry that is saved late is never passed by. A transaction that stays open in this PostgreSQL server holds both commands back; the runs still succeed, and only the age shows it.
+- The export plans a file in the database, writes it while no transaction is open, reads it back, and then confirms it. The plan stays until it is confirmed, so a run that was stopped is repeated with the same entries under the same name.
+- A file is `<number>_<transactions>_<time>.jsonl.gz.enc`: whole entries, one JSON line each, compressed, then encrypted with libsodium's secretstream. Beside it, `….manifest.json` has the range, the count, the id of the key, the SHA-256 of the file and that of the manifest before. The database keeps the hash of the last manifest, so a file missing at the end is found too. The encryption is bound to the same facts.
+- `audit:verify` reads all files: the chain, the checksums, the encryption, and every entry against the database, not only their number. So it also finds an entry that was changed, removed or added in the database.
+- An archive that does not have the last confirmed file, or has later ones, is left alone and the export fails: the database was restored from an older backup, or the path is wrong. The later files may be the only copy (see the runbook).
+- Nothing deletes from `audit_logs`, the archive or the alerts. How long they are kept is not decided.
+- Transaction numbers survive a physical backup (pgBackRest) but not a dump that is loaded into a new server: then both commands fail with "the position in the audit is ahead of this database".
+- Alerts: more than 30 different patients whose records one person opened in any 60 minutes, over all institutions, the own record not counted; or 10 refused tries, also at patients who do not exist. All entries since the last run are looked at, with every hour that they belong to, so the time of the runs does not matter.
+- One alert for as long as it goes on: it grows, and `count` is the highest number in 60 minutes. After an hour below the limit it is a new one, and so is whatever happens after it was seen.
+- Only administrators see alerts, with no patient and no time of a single opening. Seen is set once, with who and when, never by the person whom it is about: with a single administrator that alert stays open.
+- Administrators get the notice `security_alert`, without a name, at most once an hour in total. An alert within that hour is told of after it. If the queue is down the run fails, and the next one tells.
+
+- [ ] **Step 1: Write failing tests:** `test_31_distinct_patients_in_an_hour_raise_one_alert` and 30 raise none; `test_31_reads_of_one_patient_raise_none`; `test_10_denied_reads_in_an_hour_raise_an_alert`; `test_the_window_slides`; `test_an_entry_that_is_saved_late_completes_an_earlier_window`; `test_export_resumes_without_gap_or_duplicate_after_a_failed_run`; `test_entry_of_a_transaction_held_open_during_an_export_is_in_a_later_one` (a later entry that commits first is also exported exactly once); `test_of_two_exports_at_once_one_works_and_the_other_leaves_quietly`; `test_exported_file_is_encrypted_and_has_a_checksum`; `test_a_missing_or_changed_file_or_entry_is_found`; `test_an_archive_that_does_not_fit_the_database_is_left_alone`; `test_without_a_good_key_of_its_own_nothing_runs`; `test_alert_contains_no_patient_identity`; `test_support_cannot_see_alerts`; `test_an_administrator_cannot_put_the_own_alert_away`; `test_administrators_are_told_at_most_once_an_hour_without_a_name`; `test_the_audit_role_has_only_its_functions`.
 - [ ] **Step 2:** Run → FAIL.
-- [ ] **Step 3: Implement.** Export commits its position only after the archive write is confirmed. So that late commits are not skipped however long they take, add `transaction_id xid8 not null` to `audit_logs`, set by the stamp trigger from `pg_current_xact_id()`; export only rows below `pg_snapshot_xmin(pg_current_snapshot())`, read in the same statement, ordered by `(transaction_id, id)`, with the last pair as position. Index that pair and drop the `audit_logs_export` index only if the alert queries do not need it. Count openings of records by the entries with the subject `patient`: consents name a patient too. A refused try at a patient who does not exist has no `patient_id`, only the `subject_id`. The archive also holds `actor_name` and `organization_name`. The limits of `medova_app` hold for the export too: read and write in batches, and do not keep a transaction open while a file is written. The archive key is separate from `APP_KEY`.
-- [ ] **Step 4:** Run → PASS. Commit.
+- [ ] **Step 3: Implement.** The stamp trigger sets `transaction_id` from `pg_current_xact_id()`. The index on `(transaction_id, id)` takes the place of `audit_logs_export`. Count openings of records by the entries with the subject `patient`: consents name a patient too. Check with some hundred thousand entries that the flag run uses the indexes.
+- [ ] **Step 4:** Run → PASS. Commit. The copy off the server and the immutable copy need real hosting: **not done**.
 
 ### Task 11: Backup, restore drill and health
 
 **Files:** Create `infra/postgres/pgbackrest.conf`, `infra/backup/{backup.sh,restore-drill.sh}`, `Shared/Http/ReadinessController.php`, `docs/runbooks/backup-restore.md`. Test: `tests/Feature/ReadinessTest.php`; the drill script is its own test.
 
-**Interfaces — Produces:** encrypted full backup daily and WAL archiving with `archive_timeout = 300`; `GET /api/v1/ready`, reachable from localhost only, reporting `database`, `redis`, `queue_age_seconds`, `last_backup_age_seconds`, `last_audit_export_age_seconds`, each `ok|failed`; HTTP 503 if any failed.
+**Interfaces — Produces:** encrypted full backup daily and WAL archiving with `archive_timeout = 300`; `GET /api/v1/ready`, reachable from localhost only, reporting `database`, `redis`, `queue_age_seconds`, `last_backup_age_seconds`, `last_audit_export_age_seconds`, `last_audit_flag_age_seconds` (both from `app.audit_ages()`; null is `failed`), each `ok|failed`; HTTP 503 if any failed.
 
 - [ ] **Step 1:** Confirm on pgBackRest's own site that the chosen version is maintained and supports PostgreSQL 18, and record the source in the runbook. If not, stop and report; do not switch tools silently.
 - [ ] **Step 2: Write failing tests:** each dependency down → 503 naming only that check; backup older than 26 hours → `failed`; request from another address → 404.
-- [ ] **Step 3: Write `restore-drill.sh`:** back up, insert a marker row, force a WAL switch, destroy a **separate** drill container's data, restore into it, then check the marker, row counts of every table, `FORCE RLS` on every protected table, and that `medova_app` still cannot update `audit_logs`. Print elapsed time; exit non-zero on any mismatch. It must refuse to run against a container not labelled `medova.drill=true`.
+- [ ] **Step 3: Write `restore-drill.sh`:** back up, insert a marker row, force a WAL switch, destroy a **separate** drill container's data, restore into it, then check the marker, row counts of every table, `FORCE RLS` on every protected table, that `medova_app` still cannot update `audit_logs`, and that `audit:verify` passes on the restored database with a copy of the archive. Print elapsed time; exit non-zero on any mismatch. It must refuse to run against a container not labelled `medova.drill=true`.
 - [ ] **Step 4:** Implement until the tests and the drill pass. Put the measured restore time in the runbook with the data size, stating that it is a small development database.
 - [ ] **Step 5:** Commit. The off-server copy and the immutable copy need real hosting: list both in the runbook as **not done**.
 
@@ -407,7 +427,8 @@ Also: `test_no_public_route_creates_an_organization`; `test_support_and_finance_
 **Production needs** (copy to `foundation-status-ar.md`, each marked done or not):
 
 - A real SMS sender and a real email sender in place of `LogCodeSender`, which refuses to start outside development.
-- The scheduler (`schedule:run` every minute); without it expired registration data is not deleted.
+- The scheduler (`schedule:run` every minute); without it expired registration data is not deleted, the audit is not copied and nobody is warned of unusual access. Only it has `DB_AUDIT_PASSWORD` and `AUDIT_ARCHIVE_KEY`.
+- A copy of the audit archive off the server that cannot be changed, and the archive key kept somewhere else too: without the key the copies cannot be read.
 - A queue worker, restarted on each release; without it no recovery code and no invitation of a manager or other staff is sent.
 - PHP with Argon2id, and `intl`.
 - PHP-FPM, or an equivalent that can end a response before the work after it (`fastcgi_finish_request`); otherwise the time of a wrong recovery code tells whether the account exists.
