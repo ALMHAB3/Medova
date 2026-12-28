@@ -163,8 +163,10 @@ final class Invitations
     /** An invitation names only the institution that caused it, and others may have added the person without a message. */
     private static function tellWhereTheyWork(User $user): void
     {
-        foreach (DB::select('select distinct id, name from app.my_memberships() order by id') as $organization) {
-            AccountNotices::aboutWork($user, 'staff_added', new Workplace($organization->id, $organization->name));
+        foreach (DB::select("select id, name, bool_or(role = 'manager') as is_manager from app.my_memberships() group by id, name order by id") as $organization) {
+            $organization->is_manager // Who cannot leave, as the other notice says.
+                ? AccountNotices::securityChanged($user, 'manager_appointed')
+                : AccountNotices::aboutWork($user, 'staff_added', new Workplace($organization->id, $organization->name));
         }
     }
 

@@ -9,8 +9,10 @@ return new class extends Migration
     {
         DB::unprepared(<<<'SQL'
             -- THE rule for who may open which part of a patient's record, for the current user in the current institution. The
-            -- consent of the patient opens every part. What opens a part without it belongs here and nowhere else: the allergies
-            -- for the doctor of a confirmed appointment, and the basics in an emergency. A new part is added to the list.
+            -- consent of the patient opens every part. What will open a part without it belongs here: the allergies for the doctor
+            -- of a confirmed appointment, and the basics in an emergency. But app.open_record takes the end of the access from
+            -- the consents alone, and gives null without one, which is a refusal: such a rule needs an end there too. A new
+            -- part is added to the list.
             create or replace function app.may_open_record(p_patient_id uuid, p_part text) returns boolean
                 language plpgsql stable security definer set search_path = pg_catalog, app, pg_temp
                 as $$

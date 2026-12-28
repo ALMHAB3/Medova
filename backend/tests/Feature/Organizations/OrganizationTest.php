@@ -387,6 +387,18 @@ class OrganizationTest extends TestCase
         $resend((string) Str::uuid7())->assertStatus(404);
     }
 
+    /** The notice for other staff says how to leave, which a manager cannot. */
+    public function test_a_new_manager_is_told_of_that_role_on_acceptance(): void
+    {
+        [, $token] = $this->administrator();
+        $this->addOrganization($token)->assertStatus(201);
+        $this->takeNotices();
+
+        $this->acceptInvitation()->assertNoContent();
+
+        $this->assertSame([['sms', self::MANAGER, 'manager_appointed']], $this->takeNotices());
+    }
+
     public function test_an_active_account_becomes_manager_as_it_is_and_is_told(): void
     {
         [, $token] = $this->administrator();
