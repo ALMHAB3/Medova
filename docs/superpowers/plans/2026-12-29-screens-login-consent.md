@@ -121,12 +121,14 @@ apps/
 
 **Files:** create `docs/design/principles.md`, `docs/design/login-consent/`.
 
-- [ ] Restore the approved principles and palette: primary `#5F43D2`, button gradient `#482EB4` to `#7960DB`, accents `#8672DA` and `#755BDE`, surfaces `#EFECF8`, `#F3F1FA`, `#FFFFFF`, text `#211E2E` and `#55516A`, field borders `#7D7992`; green for a normal value, amber for warning, red for danger. Spacing 4, 8, 12, 16, 24, 32, 48, 64, 96; type 14, 16, 18, 20, 24, 30, 36, 48 in weights 400 and 600; radii 4, 8, 12, 16, 24, 32; IBM Plex Sans Arabic, with its licence file.
-- [ ] Draw every patient screen listed above at phone size, and every staff screen at phone and computer size.
-- [ ] Draw the states that carry risk: offline, expired request, consent ended, session ended, too many tries, suspended institution, staff member with no institution, allergies "not recorded" against "no known allergies".
-- [ ] Say in the drawing of a request: who asks, where, what they will see, for how long, and how to stop it. «أوافق» and «أرفض» are equally easy to reach; approval is not preselected.
-- [ ] Check spacing, contrast and touch targets by script, then look at each picture.
-- [ ] Send the pictures to the owner. **Stop until they approve.** Repeat after changes.
+- [x] Restore the approved principles and palette: primary `#5F43D2`, button gradient `#482EB4` to `#7960DB`, accents `#8672DA` and `#755BDE`, surfaces `#EFECF8`, `#F3F1FA`, `#FFFFFF`, text `#211E2E` and `#55516A`, field borders `#7D7992`; green for a normal value, amber for warning, red for danger. Spacing 4, 8, 12, 16, 24, 32, 48, 64, 96; type 14, 16, 18, 20, 24, 30, 36, 48 in weights 400 and 600; radii 4, 8, 12, 16, 24, 32; IBM Plex Sans Arabic, with its licence file.
+- [x] Draw every patient screen listed above at phone size, and every staff screen at phone and computer size.
+- [x] Draw the states that carry risk: offline, expired request, consent ended, session ended, too many tries, suspended institution, staff member with no institution, allergies "not recorded" against "no known allergies".
+- [x] Say in the drawing of a request: who asks, where, what they will see, for how long, and how to stop it. «أوافق» and «أرفض» are equally easy to reach; approval is not preselected.
+- [x] Check spacing, contrast and touch targets by script, then look at each picture.
+- [x] Send the pictures to the owner. **Stop until they approve.** Repeat after changes.
+
+Approved by the owner on 2026-12-29, in the livelier version (coloured headers, objects and icons).
 
 ### Task 3: Workspace, design package, client package, CI
 
