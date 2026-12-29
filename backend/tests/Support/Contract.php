@@ -60,9 +60,12 @@ final class Contract
 
     /**
      * Every answer that a test gets from a described address must be one that is described: its status, its form and, if it is an
-     * error, its code. If it was a success, the body that was sent must be one that is described too.
+     * error, its code with its message. What was sent may only have fields that are described, or else a wrong name would go
+     * unnoticed, because the server ignores what it does not know. If it was a success, the body must be a described one too.
+     *
+     * @param  list<string>  $unknown  fields that the test sends although they are not described, such as "contract.id"
      */
-    public static function check(Request $request, TestResponse $response): void
+    public static function check(Request $request, TestResponse $response, array $unknown = []): void
     {
         $route = $request->route();
         $place = $route instanceof Route ? self::place($request->method(), self::path($route)) : '';
@@ -88,24 +91,44 @@ final class Contract
             Assert::assertNull(self::fault($answer, "$at/content/application~1json/schema"), "$what is not as in openapi.yaml: {$response->getContent()}");
 
             if (isset($answer->error)) {
-                Assert::assertContains($answer->error->code, self::codes($at), "$what: this code is not among the examples of openapi.yaml");
+                Assert::assertContains([$answer->error->code, $answer->error->message], self::errors($at), "$what: this code with this message is not among the examples of openapi.yaml");
             }
         }
 
+        $sent = json_decode($request->getContent()) ?: new stdClass; // PHP writes an empty object as [].
+        $names = array_diff(self::undescribed($sent, "$place/requestBody/content/application~1json/schema"), $unknown);
+        Assert::assertSame([], array_values($names), "$what was sent fields that are not in openapi.yaml");
+
         if ($response->isSuccessful() && self::at("$place/requestBody")[0] !== null) {
-            $sent = json_decode($request->getContent()) ?: new stdClass; // PHP writes an empty object as [].
             Assert::assertNull(self::fault($sent, "$place/requestBody/content/application~1json/schema"), "$what took what openapi.yaml does not allow");
         }
     }
 
-    /** @return list<string> of the errors that the response at this place names */
-    public static function codes(string $response): array
+    /** @return list<array{string, string}> the code and the message of the errors that the response at this place names */
+    private static function errors(string $response): array
     {
-        $codes = [];
-        foreach (self::at("$response/content/application~1json/examples")[0] as $name => $example) {
-            $codes[] = self::at("$response/content/application~1json/examples/$name")[0]->value->error->code;
+        $examples = "$response/content/application~1json/examples";
+
+        return array_map(function (string $name) use ($examples) {
+            $error = self::at("$examples/$name")[0]->value->error;
+
+            return [$error->code, $error->message];
+        }, array_keys((array) self::at($examples)[0]));
+    }
+
+    /** @return list<string> the fields that the schema at this place does not name, at any depth */
+    private static function undescribed(mixed $sent, string $place): array
+    {
+        if (! $sent instanceof stdClass) {
+            return [];
+        }
+        [$schema, $at] = self::at($place);
+        $names = [];
+        foreach ($sent as $name => $value) {
+            $inside = isset($schema->properties->$name) ? self::undescribed($value, "$at/properties/$name") : null;
+            array_push($names, ...($inside === null ? [$name] : array_map(fn (string $field) => "$name.$field", $inside)));
         }
 
-        return $codes;
+        return $names;
     }
 }

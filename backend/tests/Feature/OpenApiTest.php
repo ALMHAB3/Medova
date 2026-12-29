@@ -109,13 +109,35 @@ class OpenApiTest extends TestCase
             $answer = $this->as($patient)->getJson('/api/v1/me')->assertOk();
             $answer->setContent(json_encode($change($answer->json())));
 
-            try {
-                Contract::check($this->app['request'], $answer);
-            } catch (AssertionFailedError) {
-                continue;
-            }
-            $this->fail("$what was not found");
+            $this->assertRefused($what, $answer);
         }
+    }
+
+    public function test_another_message_or_a_wrong_field_name_fails_the_test_too(): void
+    {
+        $patient = Actors::patient();
+        $url = '/api/v1/me/allergies';
+
+        $this->as($patient)->postJson($url, ['substance' => 'مادة المثال'])->assertStatus(201);
+        $answer = $this->as($patient)->postJson("$url/none-known")->assertStatus(422);
+        $answer->setContent(json_encode(['error' => ['message' => 'نص آخر'] + $answer->json('error')]));
+        $this->assertRefused('another message', $answer);
+
+        // The server ignores the name that it does not know, and the reaction would be lost.
+        $this->unknownFields = ['effect'];
+        $answer = $this->as($patient)->postJson($url, ['substance' => 'مادة أخرى', 'effect' => 'طفح'])->assertStatus(201);
+        $this->assertRefused('a wrong field name', $answer);
+    }
+
+    /** What the last request got. */
+    private function assertRefused(string $what, TestResponse $answer): void
+    {
+        try {
+            Contract::check($this->app['request'], $answer);
+        } catch (AssertionFailedError) {
+            return;
+        }
+        $this->fail("$what was not found");
     }
 
     public function test_the_answers_to_the_screens_are_as_described(): void

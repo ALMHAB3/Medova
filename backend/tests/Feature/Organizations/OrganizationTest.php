@@ -117,6 +117,7 @@ class OrganizationTest extends TestCase
     #[DataProvider('badRates')]
     public function test_a_rate_that_was_not_agreed_as_a_whole_number_is_refused(mixed $rates, string $field, string $type = 'hospital'): void
     {
+        $this->unknownFields = ['rates.surgery'];
         [, $token] = $this->administrator();
 
         $response = $this->addOrganization($token, ['rates' => $rates, 'type' => $type])->assertStatus(422)->assertJsonPath('error.code', 'validation_failed');
@@ -244,6 +245,7 @@ class OrganizationTest extends TestCase
 
     public function test_fields_that_nobody_asked_for_are_ignored(): void
     {
+        $this->unknownFields = ['status', 'id', 'contract.id', 'contract.created_at', 'contract.organization_id'];
         [, $token] = $this->administrator();
 
         $this->addOrganization($token, ['status' => 'suspended', 'id' => 'x', 'contract' => $this->contract(['id' => 'x', 'created_at' => 'x', 'organization_id' => 'x'])])

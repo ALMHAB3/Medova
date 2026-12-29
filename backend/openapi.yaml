@@ -5,14 +5,16 @@ info:
   version: '1.0.0'
   description: |
     What the server answers. tests/Feature/OpenApiTest.php holds it against the routes, and every test that asks the
-    server against the answers, so a change of one without the other fails.
+    server against what it sends and gets. So an answer that some test gets and that is not described here fails. What is
+    described but occurs in no test comes from reading the code; that is mostly organization_required and too_many_requests.
 
     - Input and answers are JSON. A path without this prefix does not exist.
     - A patient and a member of staff have separate accounts. "security" says whose token an address takes; for everyone
       else it answers 404, as for anything out of their reach.
     - Addresses under /organization need X-Organization-Id. It decides nothing by itself: the server checks each time that
       the person works there.
-    - "examples" of an answer name all the error codes that the address can give with that status.
+    - "examples" of an answer name the error codes of the address with that status, and have each message that a code has
+      there. Decide by the code; the message is for the person.
     - Unknown fields of a request are ignored. Texts are trimmed, except passwords.
     - Every answer has X-Request-Id, by which a fault can be found in the log, and "Cache-Control: no-store".
     - All people, institutions, numbers and rates here are made up.
@@ -313,7 +315,7 @@ paths:
               examples:
                 validation_failed: {$ref: '#/components/examples/validation_failed'}
                 invalid_invitation: {$ref: '#/components/examples/invalid_invitation'}
-                contact_taken: {$ref: '#/components/examples/contact_taken'}
+                contact_taken: {$ref: '#/components/examples/contact_taken_at_work'}
         "429": {$ref: '#/components/responses/TooManyRequests'}
         default: {$ref: '#/components/responses/Other'}
 
@@ -474,7 +476,7 @@ paths:
               examples:
                 validation_failed: {$ref: '#/components/examples/validation_failed'}
                 invalid_code: {$ref: '#/components/examples/invalid_code'}
-                contact_taken: {$ref: '#/components/examples/contact_taken'}
+                contact_taken: {$ref: '#/components/examples/contact_taken_by_another'}
         default: {$ref: '#/components/responses/Other'}
 
   /auth/two-factor/setup:
@@ -565,7 +567,7 @@ paths:
               schema: {$ref: '#/components/schemas/Error'}
               examples:
                 validation_failed: {$ref: '#/components/examples/validation_failed'}
-                invalid_code: {$ref: '#/components/examples/invalid_code'}
+                invalid_code: {$ref: '#/components/examples/invalid_authenticator_code'}
         "429": {$ref: '#/components/responses/TooManyRequests'}
         default: {$ref: '#/components/responses/Other'}
 
@@ -594,7 +596,7 @@ paths:
               schema: {$ref: '#/components/schemas/Error'}
               examples:
                 validation_failed: {$ref: '#/components/examples/validation_failed'}
-                invalid_code: {$ref: '#/components/examples/invalid_code'}
+                invalid_code: {$ref: '#/components/examples/invalid_authenticator_code'}
         "429": {$ref: '#/components/responses/TooManyRequests'}
         default: {$ref: '#/components/responses/Other'}
 
@@ -748,7 +750,7 @@ paths:
               schema: {$ref: '#/components/schemas/Error'}
               examples:
                 request_expired: {$ref: '#/components/examples/request_expired'}
-                already_answered: {$ref: '#/components/examples/already_answered'}
+                already_answered: {$ref: '#/components/examples/already_approved'}
         default: {$ref: '#/components/responses/Other'}
 
   /me/consents:
@@ -889,8 +891,8 @@ paths:
               type: object
               required: [substance]
               properties:
-                substance: {type: string, minLength: 2}
-                reaction: {type: [string, 'null']}
+                substance: {$ref: '#/components/schemas/Substance'}
+                reaction: {$ref: '#/components/schemas/Reaction'}
                 replaces:
                   description: 'An own entry that this one corrects: it is withdrawn at the same moment.'
                   type: [string, 'null']
@@ -941,7 +943,6 @@ paths:
               examples:
                 allergies_recorded: {$ref: '#/components/examples/allergies_recorded'}
                 already_recorded: {$ref: '#/components/examples/already_recorded'}
-                too_many_allergies: {$ref: '#/components/examples/too_many_allergies'}
         "429": {$ref: '#/components/responses/TooManyRequests'}
         default: {$ref: '#/components/responses/Other'}
 
@@ -958,7 +959,9 @@ paths:
           content:
             application/json:
               schema: {type: object, additionalProperties: false, required: [message], properties: {message: {type: string, minLength: 1}}}
-              examples: {allergy: {value: {message: سُحب التسجيل. يبقى ظاهرًا، مع تاريخ سحبه، لكل طبيب توافق على فتح ملفك، حتى يسألك عنه عند الحاجة.}}}
+              examples:
+                allergy: {value: {message: سُحب التسجيل. يبقى ظاهرًا، مع تاريخ سحبه، لكل طبيب توافق على فتح ملفك، حتى يسألك عنه عند الحاجة.}}
+                none_known: {value: {message: سُحب قولك إنه لا توجد حساسية معروفة، ولن يظهر للأطباء بعد الآن.}}
         "401": {$ref: '#/components/responses/Unauthenticated'}
         "404": {$ref: '#/components/responses/NotFound'}
         "422":
@@ -1255,7 +1258,7 @@ paths:
               examples:
                 organization_required: {$ref: '#/components/examples/organization_required'}
                 validation_failed: {$ref: '#/components/examples/validation_failed'}
-                own_membership: {$ref: '#/components/examples/own_membership'}
+                own_membership: {$ref: '#/components/examples/own_name'}
         default: {$ref: '#/components/responses/Other'}
     delete:
       operationId: removeStaff
@@ -1276,7 +1279,7 @@ paths:
               schema: {$ref: '#/components/schemas/Error'}
               examples:
                 organization_required: {$ref: '#/components/examples/organization_required'}
-                own_membership: {$ref: '#/components/examples/own_membership'}
+                own_membership: {$ref: '#/components/examples/own_manager_role'}
         default: {$ref: '#/components/responses/Other'}
 
   /organization/staff/{membership}/invitation:
@@ -1501,8 +1504,8 @@ paths:
               type: object
               required: [substance]
               properties:
-                substance: {type: string, minLength: 2}
-                reaction: {type: [string, 'null']}
+                substance: {$ref: '#/components/schemas/Substance'}
+                reaction: {$ref: '#/components/schemas/Reaction'}
                 replaces:
                   description: 'An own entry that this one corrects: it is withdrawn at the same moment.'
                   type: [string, 'null']
@@ -1535,6 +1538,7 @@ paths:
                 organization_required: {$ref: '#/components/examples/organization_required'}
                 validation_failed: {$ref: '#/components/examples/validation_failed'}
                 not_your_entry: {$ref: '#/components/examples/not_your_entry'}
+                entry_of_patient: {$ref: '#/components/examples/entry_of_patient'}
                 already_withdrawn: {$ref: '#/components/examples/already_withdrawn'}
                 already_recorded: {$ref: '#/components/examples/already_recorded'}
         "429": {$ref: '#/components/responses/TooManyRequests'}
@@ -1611,6 +1615,7 @@ paths:
               examples:
                 organization_required: {$ref: '#/components/examples/organization_required'}
                 not_your_entry: {$ref: '#/components/examples/not_your_entry'}
+                entry_of_patient: {$ref: '#/components/examples/entry_of_patient'}
         "429": {$ref: '#/components/responses/TooManyRequests'}
         default: {$ref: '#/components/responses/Other'}
 
@@ -2141,7 +2146,7 @@ paths:
           content:
             application/json:
               schema: {$ref: '#/components/schemas/Error'}
-              examples: {already_accepted: {$ref: '#/components/examples/already_accepted'}}
+              examples: {already_accepted: {$ref: '#/components/examples/manager_accepted'}}
         "429": {$ref: '#/components/responses/TooManyRequests'}
         "503": {$ref: '#/components/responses/DeliveryFailed'}
         default: {$ref: '#/components/responses/Other'}
@@ -2466,8 +2471,17 @@ components:
     delivery_failed: {value: {error: {code: delivery_failed, message: تعذر إرسال الرسالة الآن. حاول مرة أخرى بعد قليل.}}}
     invalid_login: {value: {error: {code: invalid_login, message: بيانات الدخول أو كلمة المرور غير صحيحة.}}}
     invalid_code: {value: {error: {code: invalid_code, message: الرمز غير صحيح أو انتهت صلاحيته. تأكد منه أو اطلب رمزًا جديدًا.}}}
+    invalid_authenticator_code:
+      summary: Of an authenticator.
+      value: {error: {code: invalid_code, message: الرمز غير صحيح أو استُخدم من قبل. اكتب الرمز الظاهر الآن في تطبيق التحقق، أو انتظر الرمز التالي.}}
     username_taken: {value: {error: {code: username_taken, message: اسم المستخدم مستخدم من قبل. اختر اسمًا آخر.}}}
     contact_taken: {value: {error: {code: contact_taken, message: يوجد حساب بهذا الهاتف أو البريد. سجّل الدخول بدلًا من إنشاء حساب جديد.}}}
+    contact_taken_at_work:
+      summary: For someone who accepts an invitation.
+      value: {error: {code: contact_taken, message: هذا الرقم مؤكد في حساب عمل آخر. سجّل الدخول إليه، أو تواصل مع من دعاك.}}
+    contact_taken_by_another:
+      summary: For someone who has an account.
+      value: {error: {code: contact_taken, message: هذا الرقم أو البريد مؤكد في حساب آخر.}}
     contact_in_use: {value: {error: {code: contact_in_use, message: هذا الرقم أو البريد مؤكد في حسابك من قبل.}}}
     invalid_invitation:
       value: {error: {code: invalid_invitation, message: رمز الدعوة غير صحيح أو انتهت صلاحيته. تأكد منه أو اطلب دعوة جديدة ممن دعاك.}}
@@ -2477,6 +2491,9 @@ components:
     organization_required: {value: {error: {code: organization_required, message: اختر المؤسسة التي تعمل فيها الآن.}}}
     request_expired: {value: {error: {code: request_expired, message: انتهى وقت هذا الطلب. اطلب من الطبيب إرسال طلب جديد.}}}
     already_answered: {value: {error: {code: already_answered, message: رفضت هذا الطلب من قبل. إن غيّرت رأيك فاطلب من الطبيب إرسال طلب جديد.}}}
+    already_approved:
+      summary: The answer was yes.
+      value: {error: {code: already_answered, message: وافقت على هذا الطلب من قبل. لمنع الاطلاع اسحب الموافقة من قائمة الموافقات.}}
     invalid_file_number: {value: {error: {code: invalid_file_number, message: رقم الملف غير صحيح. راجع أرقامه مع المريض.}}}
     record_closed: {value: {error: {code: record_closed, message: هذا الملف مغلق. اطلب من المريض الموافقة على فتحه.}}}
     consent_ended:
@@ -2486,15 +2503,27 @@ components:
     not_your_entry:
       value:
         error: {code: not_your_entry, message: كتب هذا التسجيل طبيب، ولا يسحبه غيره. إن كان فيه خطأ فيصححه من كتبه، أو يضيف طبيب آخر تسجيلًا جديدًا.}
+    entry_of_patient:
+      summary: The same code, for an entry that the patient wrote.
+      value: {error: {code: not_your_entry, message: كتب المريض هذا التسجيل، ولا يسحبه غيره. أضف تسجيلًا جديدًا بما تعرفه.}}
     already_recorded: {value: {error: {code: already_recorded, message: هذا مسجل من قبل.}}}
     allergies_recorded: {value: {error: {code: allergies_recorded, message: توجد حساسية مسجلة، فلا يمكن تسجيل أنه لا توجد حساسية معروفة.}}}
     too_many_allergies: {value: {error: {code: too_many_allergies, message: وصلت إلى أكبر عدد من التسجيلات. اسحب ما لا تحتاجه أولًا.}}}
     branch_exists: {value: {error: {code: branch_exists, message: لمؤسستكم فرع بهذا الاسم من قبل.}}}
     already_has_role: {value: {error: {code: already_has_role, message: لهذا الشخص هذا الدور في المؤسسة من قبل.}}}
     own_membership: {value: {error: {code: own_membership, message: لا يمكنك إضافة دور لنفسك. اطلب ذلك من إدارة مدوفا.}}}
+    own_name:
+      summary: For the own name.
+      value: {error: {code: own_membership, message: لا يمكنك تغيير اسمك بنفسك. اطلب ذلك من إدارة مدوفا.}}
+    own_manager_role:
+      summary: For ending the own role.
+      value: {error: {code: own_membership, message: لا يمكنك إنهاء دورك مديرًا بنفسك. اطلب ذلك من إدارة مدوفا.}}
     last_administrator: {value: {error: {code: last_administrator, message: هذا آخر مدير للمنصة. أضف مديرًا آخر وانتظر قبوله الدعوة أولًا.}}}
     own_two_factor: {value: {error: {code: own_two_factor, message: لا يمكنك إلغاء تحققك بنفسك. اطلب ذلك من مدير آخر للمنصة.}}}
     already_accepted: {value: {error: {code: already_accepted, message: قبل هذا الشخص الدعوة من قبل، وحسابه يعمل.}}}
+    manager_accepted:
+      summary: Of the manager of an institution.
+      value: {error: {code: already_accepted, message: قبل المدير الدعوة من قبل، وحسابه يعمل.}}
     own_alert: {value: {error: {code: own_alert, message: هذا التنبيه عن حسابك أنت. يراجعه مدير آخر للمنصة.}}}
     alert_changed: {value: {error: {code: alert_changed, message: زاد هذا التنبيه بعد أن فتحته. راجعه من جديد أولًا.}}}
     rate_required: {value: {error: {code: rate_required, message: اكتب النسبة المتفق عليها في العقد لخدمة واحدة على الأقل.}}}
@@ -2516,6 +2545,16 @@ components:
         error: {code: validation_failed, message: تحقق من البيانات المدخلة., fields: {phone: [حقل رقم الهاتف مطلوب.]}}
 
   schemas:
+    Substance:
+      description: 'At least one letter. Spaces and look-alike letters are put in order first, and the length is that of what is left.'
+      type: string
+      minLength: 2
+      maxLength: 120
+    Reaction:
+      description: As the substance, but longer. Without one it is null or left out.
+      type: [string, 'null']
+      minLength: 2
+      maxLength: 300
     Id: {type: string, format: uuid}
     Time: {description: 'UTC, to the second.', type: string, format: date-time, pattern: '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$'}
     Day: {description: A calendar day in Tripoli., type: string, format: date}

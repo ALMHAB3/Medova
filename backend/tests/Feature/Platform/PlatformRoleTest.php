@@ -30,6 +30,7 @@ class PlatformRoleTest extends TestCase
     #[TestWith([null])]
     public function test_support_cannot_add_platform_staff(?string $role): void
     {
+        $this->unknownFields = ['phone', 'role']; // Each route gets what only one of them takes.
         $id = $this->staff(self::OTHER, $role);
         $token = $this->passedLogin(self::OTHER);
         $routes = 0;

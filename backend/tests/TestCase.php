@@ -23,9 +23,12 @@ abstract class TestCase extends BaseTestCase
         return parent::setUpTraits();
     }
 
+    /** @var list<string> fields that this test sends although openapi.yaml does not name them (Contract::check) */
+    protected array $unknownFields = [];
+
     /** So all tests together hold the server against openapi.yaml. */
     protected function createTestResponse($response, $request)
     {
-        return tap(parent::createTestResponse($response, $request), fn ($answer) => Contract::check($request, $answer));
+        return tap(parent::createTestResponse($response, $request), fn ($answer) => Contract::check($request, $answer, $this->unknownFields));
     }
 }
