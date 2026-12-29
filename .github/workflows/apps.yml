@@ -33,10 +33,14 @@ jobs:
       - run: flutter pub get --enforce-lockfile
       - run: dart format --output=none --set-exit-if-changed .
       - run: flutter analyze
-      - run: flutter test packages/medova_ui
-      - run: flutter test packages/medova_api
-      - run: flutter test patient
-      - run: flutter test staff
+      - run: flutter test
+        working-directory: apps/packages/medova_ui
+      - run: flutter test
+        working-directory: apps/packages/medova_api
+      - run: flutter test
+        working-directory: apps/patient
+      - run: flutter test
+        working-directory: apps/staff
       - name: The storage of a browser, in a browser
         run: flutter test --platform chrome test/store_web_test.dart
         working-directory: apps/packages/medova_api

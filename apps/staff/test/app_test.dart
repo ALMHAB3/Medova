@@ -18,6 +18,9 @@ void main() {
       expect(tester.takeException(), isNull);
       final title = find.text('أهلًا بك في مدوفا');
       expect(title, findsOne);
+      if (width == 1280) {
+        expect(tester.getCenter(title).dy, closeTo(350, 60), reason: 'in the middle, beside the scene');
+      }
       expect(Directionality.of(tester.element(title)), TextDirection.rtl);
       expect(Localizations.localeOf(tester.element(title)).languageCode, 'ar');
     });
