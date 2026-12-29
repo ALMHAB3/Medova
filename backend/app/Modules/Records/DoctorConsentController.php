@@ -42,16 +42,34 @@ final class DoctorConsentController
         return response()->json(['request_id' => $made->request_id, 'expires_at' => CarbonImmutable::parse($made->valid_until)->toIso8601ZuluString()], 202);
     }
 
-    /** @return array<string, mixed> who the patient is only once they have approved, and while that consent is active */
+    /**
+     * The own ones that are pending, or approved with a consent that is still active: an application that was closed or loaded
+     * again has lost their ids. Not audited, as for a single one: it says nothing that the doctor was not told before.
+     *
+     * @return array{requests: list<array<string, mixed>>} the newest first
+     */
+    public function index(): array
+    {
+        return ['requests' => array_map(
+            fn (object $request) => ['id' => $request->id] + self::shown($request),
+            DB::select('select * from app.doctor_consent_requests()'),
+        )];
+    }
+
+    /** @return array<string, mixed> */
     public function show(string $consentRequest): array
     {
-        $found = DB::selectOne('select * from app.consent_request_status(?)', [$consentRequest]) ?? abort(404);
+        return self::shown(DB::selectOne('select * from app.consent_request_status(?)', [$consentRequest]) ?? abort(404));
+    }
 
+    /** @return array<string, mixed> who the patient is only once they have approved, and while that consent is active */
+    private static function shown(object $request): array
+    {
         return [
-            'status' => $found->status,
-            'expires_at' => CarbonImmutable::parse($found->expires_at)->toIso8601ZuluString(),
-            'patient' => $found->patient_id === null ? null : ['id' => $found->patient_id, 'name' => $found->patient_name],
-            'consent_expires_at' => $found->consent_expires_at === null ? null : CarbonImmutable::parse($found->consent_expires_at)->toIso8601ZuluString(),
+            'status' => $request->status,
+            'expires_at' => CarbonImmutable::parse($request->expires_at)->toIso8601ZuluString(),
+            'patient' => $request->patient_id === null ? null : ['id' => $request->patient_id, 'name' => $request->patient_name],
+            'consent_expires_at' => $request->consent_expires_at === null ? null : CarbonImmutable::parse($request->consent_expires_at)->toIso8601ZuluString(),
         ];
     }
 }

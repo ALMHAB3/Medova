@@ -113,8 +113,9 @@ class PermissionMatrixTest extends TestCase
             204 DELETE organization/staff/{membership}
             202 POST organization/staff/{membership}/invitation
 
-        Any doctor, to ask a patient for consent                  401    404      404            yes     yes                yes               404        404      404         404         404            404      404      403
+        Any doctor, asking a patient for consent                  401    404      404            yes     yes                yes               404        404      404         404         404            404      404      403
             202 POST organization/consent-requests
+            200 GET organization/consent-requests
 
         The doctor to whom the patient said yes                   401    404      404            yes     404                404               404        404      404         404         404            404      404      403
             200 GET organization/consent-requests/{consentRequest}
@@ -166,6 +167,7 @@ class PermissionMatrixTest extends TestCase
         'GET me/consents' => self::DOCTOR,
         'GET me/access-log' => self::DOCTOR,
         'GET organization/patients/{patient}/allergies' => self::SUBSTANCES['patient'],
+        'GET organization/consent-requests' => self::NAMES['family_name'],
         'GET organization/consent-requests/{consentRequest}' => self::NAMES['family_name'],
     ];
 
@@ -354,6 +356,7 @@ class PermissionMatrixTest extends TestCase
         return match ($route) {
             'GET health', 'GET auth/sessions', 'POST auth/logout', 'GET me', 'GET me/consents', 'GET me/allergies',
             'POST me/allergies/none-known', 'POST auth/two-factor/setup', 'GET auth/organizations', 'GET organization', 'GET organization/contracts', 'GET organization/staff',
+            'GET organization/consent-requests',
             'GET admin/platform-staff', 'GET admin/organizations' => [[], []],
             'GET ready' => $this->withServerVariables(['REMOTE_ADDR' => '203.0.113.5']) ? [[], []] : [],
 

@@ -95,6 +95,140 @@ class ConsentTest extends TestCase
         $this->assertSame([KeyedHash::of('consent.file_number', $real), KeyedHash::of('consent.file_number', $unknown)], $this->owner()->table('consent_requests')->orderBy('id')->pluck('file_number_hash')->all());
     }
 
+    /** After a reload the application knows no id any more. */
+    public function test_a_doctor_finds_the_own_open_requests_and_consents_again(): void
+    {
+        $doctor = Actors::doctor();
+        $this->approved($doctor, $named = Actors::patient(['family_name' => 'الأول']));
+        $consent = $this->owner()->table('consents')->sole();
+        $pending = $this->request($doctor, Actors::patient());
+        $audit = $this->audit();
+
+        $listed = $this->mine($doctor);
+
+        $this->assertSame([$pending, $consent->request_id], array_column($listed, 'id'));
+        $this->assertSame(['id' => $this->patientId($named), 'name' => 'تجربة الاختبار الأول'], $listed[1]['patient']);
+        foreach ($listed as $request) {
+            $this->poll($doctor, $request['id'])->assertExactJson(array_diff_key($request, ['id' => 0]));
+        }
+        $this->assertSame($audit, $this->audit()); // As for the single request, nothing here is news.
+    }
+
+    public function test_the_list_has_only_what_is_pending_or_still_open(): void
+    {
+        [$doctor, $patient] = [Actors::doctor(), Actors::patient()];
+        $left = fn () => array_column($this->mine($doctor), 'status');
+
+        $declined = $this->request($doctor, $patient);
+        $this->answer($patient, $declined, 'decline')->assertNoContent();
+        $this->assertSame([], $left());
+
+        $expired = $this->request($doctor, $patient);
+        $this->age('consent_requests', $expired, '14:58 minutes');
+        $this->assertSame(['pending'], $left());
+        $this->age('consent_requests', $expired, '15 minutes');
+        $this->assertSame([], $left());
+
+        [, , $consent] = $this->approved($doctor, $patient = Actors::patient());
+        // Approved at the last moment, which is the longest that a request can matter.
+        $this->age('consent_requests', $this->owner()->table('consents')->value('request_id'), '24 hours 14 minutes 57 seconds');
+        $this->age('consents', $consent, '23:59:58');
+        $this->assertSame(['approved'], $left());
+        $this->age('consents', $consent, '24:00:00');
+        $this->assertSame([], $left());
+
+        [, , $consent] = $this->approved($doctor, $patient);
+        $this->assertSame(['approved'], $left());
+        $this->revoke($patient, $consent)->assertNoContent();
+        $this->assertSame([], $left());
+    }
+
+    /** Neither by being there or not, nor by what is in it, its place, its length or the work for it. */
+    public function test_the_list_does_not_tell_whether_a_file_number_exists(): void
+    {
+        $shapes = $queries = [];
+
+        foreach ([$this->fileNumber(Actors::patient()), FileNumber::generate()] as $number) {
+            $doctor = Actors::doctor();
+            $this->mine($doctor); // The first request of a session also notes when it was used.
+            $first = $this->ask($doctor, $number)->json('request_id'); // The second takes its place.
+            $ids = [$this->ask($doctor, $number)->json('request_id'), $this->ask($doctor, FileNumber::generate())->json('request_id'), $this->request($doctor, Actors::patient())];
+            DB::enableQueryLog();
+            $answer = $this->as($doctor)->getJson(self::ASK)->assertOk();
+            $queries[] = array_column(DB::getQueryLog(), 'query');
+            DB::flushQueryLog();
+            DB::disableQueryLog();
+            $this->assertSame(array_reverse($ids), array_column($answer->json('requests'), 'id'));
+            $this->assertNotContains($first, $ids);
+            foreach ($answer->json('requests') as $request) {
+                $this->assertSame(['id', 'status', 'expires_at', 'patient', 'consent_expires_at'], array_keys($request));
+                $this->assertSame(['pending', null, null], [$request['status'], $request['patient'], $request['consent_expires_at']]);
+            }
+            foreach ($ids as $id) {
+                $this->age('consent_requests', $id, '15 minutes');
+            }
+            $shapes[] = [$this->shape($answer), $this->shape($this->as($doctor)->getJson(self::ASK)->assertExactJson(['requests' => []]))];
+        }
+
+        $this->assertSame($shapes[0], $shapes[1]);
+        $this->assertSame($queries[0], $queries[1]);
+    }
+
+    public function test_the_list_is_of_that_doctor_in_that_organization_only(): void
+    {
+        [$doctor, $patient] = $this->approved();
+        $this->request($doctor, Actors::patient());
+        $elsewhere = $doctor->in(Actors::organization());
+        Actors::member($elsewhere->organization, 'doctor', $doctor->id);
+        $there = $this->request($elsewhere, $patient);
+
+        $this->assertCount(2, $this->mine($doctor));
+        $this->assertSame([$there], array_column($this->mine($elsewhere), 'id'));
+        foreach ([Actors::doctor($doctor->organization), Actors::doctor()] as $other) {
+            $this->assertSame([], $this->mine($other));
+        }
+        foreach ([$patient->in($doctor->organization), Actors::manager($doctor->organization), Actors::reception($doctor->organization), Actors::doctor()->in($doctor->organization), Actors::administrator()->in($doctor->organization)] as $other) {
+            $this->as($other)->getJson(self::ASK)->assertStatus(404)->assertJsonPath('error.code', 'not_found');
+        }
+        $this->as($doctor->in(null))->getJson(self::ASK)->assertStatus(422)->assertJsonPath('error.code', 'organization_required');
+        $this->as(null)->getJson(self::ASK)->assertStatus(401);
+    }
+
+    public function test_the_list_ends_with_the_membership(): void
+    {
+        [$doctor] = $this->approved();
+        $this->request($doctor, Actors::patient());
+        $function = fn () => $this->attempt($doctor, fn () => count(DB::select('select * from app.doctor_consent_requests()')));
+        $this->assertSame(2, $function());
+        $this->leave($doctor);
+
+        $this->as($doctor)->getJson(self::ASK)->assertStatus(404);
+        $this->assertSame(0, $function());
+
+        Actors::member($doctor->organization, 'doctor', $doctor->id); // Who starts from nothing.
+        $this->assertSame([], $this->mine($doctor));
+
+        $this->request($doctor, Actors::patient());
+        $this->owner()->table('organizations')->where('id', $doctor->organization)->update(['status' => 'suspended', 'suspension_reason' => 'contract_breach']);
+        $this->as($doctor)->getJson(self::ASK)->assertStatus(404);
+        $this->assertSame(0, $function());
+    }
+
+    public function test_the_list_has_an_end(): void
+    {
+        $doctor = Actors::doctor();
+        $this->request($doctor, Actors::patient());
+        $row = array_diff_key((array) $this->owner()->table('consent_requests')->sole(), ['id' => 0]);
+        $rows = array_map(fn (int $i) => ['file_number_hash' => hash('sha256', "$i")] + $row, range(1, 500));
+        $this->owner()->table('consent_requests')->insert($rows);
+        $newest = $this->owner()->table('consent_requests')->orderByDesc('id')->value('id');
+
+        $listed = $this->mine($doctor);
+
+        $this->assertCount(500, $listed);
+        $this->assertSame($newest, $listed[0]['id']);
+    }
+
     public function test_wrong_check_digit_is_422_before_any_lookup(): void
     {
         $doctor = Actors::doctor();
@@ -561,6 +695,7 @@ class ConsentTest extends TestCase
             $isPatient = in_array($who, ['patient', 'patient in A'], true);
             $this->assertSame($who === 'doctor' ? 1 : 0, $count('select * from app.request_consent(?, ?)', [$this->fileNumber($patient), str_repeat('a', 64)]), "$who asks");
             $this->assertSame($who === 'doctor' ? 1 : 0, $count('select * from app.consent_request_status(?)', [$pending]), "$who polls");
+            $this->assertSame($who === 'doctor' ? 2 : 0, $count('select * from app.doctor_consent_requests()'), "$who lists the own requests");
             $this->assertSame($isPatient ? 1 : 0, $count('select * from app.my_consent_requests()'), "$who lists requests");
             $this->assertSame($isPatient ? 1 : 0, $count('select * from app.my_consents()'), "$who lists consents");
             $this->assertSame($isPatient ? 1 : 0, $count("select * from app.answer_consent_request(?, 'approved')", [$pending]), "$who approves");
@@ -715,6 +850,12 @@ class ConsentTest extends TestCase
     private function poll(SignedIn $doctor, string $id): TestResponse
     {
         return $this->as($doctor)->getJson(self::ASK."/$id")->assertOk();
+    }
+
+    /** @return list<array<string, mixed>> */
+    private function mine(SignedIn $doctor): array
+    {
+        return $this->as($doctor)->getJson(self::ASK)->assertOk()->json('requests');
     }
 
     private function answer(SignedIn $patient, string $id, string $answer): TestResponse

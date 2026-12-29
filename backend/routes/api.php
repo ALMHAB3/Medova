@@ -99,6 +99,7 @@ Route::group(['accounts' => ['staff']], function () {
 
         Route::middleware('organization-role:doctor')->group(function () {
             Route::post('/consent-requests', [DoctorConsentController::class, 'store']);
+            Route::get('/consent-requests', [DoctorConsentController::class, 'index']);
             Route::get('/consent-requests/{consentRequest}', [DoctorConsentController::class, 'show']);
 
             // Whatever is under /patients/{patient} begins with RecordAccess::open, before it looks at the input.
