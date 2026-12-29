@@ -4,6 +4,7 @@ namespace Tests;
 
 use Illuminate\Foundation\Testing\TestCase as BaseTestCase;
 use RuntimeException;
+use Tests\Support\Contract;
 
 abstract class TestCase extends BaseTestCase
 {
@@ -20,5 +21,11 @@ abstract class TestCase extends BaseTestCase
         }
 
         return parent::setUpTraits();
+    }
+
+    /** So all tests together hold the server against openapi.yaml. */
+    protected function createTestResponse($response, $request)
+    {
+        return tap(parent::createTestResponse($response, $request), fn ($answer) => Contract::check($request, $answer));
     }
 }

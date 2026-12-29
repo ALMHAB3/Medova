@@ -58,7 +58,7 @@ php artisan test --testsuite=General          # everything else, also the rules 
 php artisan test --testsuite=Unit
 ```
 
-A new route, or a new kind of person, must be added to the table in `tests/Feature/PermissionMatrixTest.php`; that test alone takes about half a minute. `tests/Feature/IncidentPageTest.php` runs the SQL of [incident.md](incident.md) from the page itself.
+A new route, or a new kind of person, must be added to the table in `tests/Feature/PermissionMatrixTest.php`; that test alone takes about half a minute. It must also be described in `backend/openapi.yaml`, with every error code: all tests hold the answers they get against that file. `tests/Feature/IncidentPageTest.php` runs the SQL of [incident.md](incident.md) from the page itself.
 
 `php artisan test --parallel` does not work here: every process would need its own database, and only the superuser can make one with the right roles.
 

@@ -1,0 +1,2944 @@
+openapi: '3.1.1'
+
+info:
+  title: Medova API
+  version: '1.0.0'
+  description: |
+    What the server answers. tests/Feature/OpenApiTest.php holds it against the routes, and every test that asks the
+    server against the answers, so a change of one without the other fails.
+
+    - Input and answers are JSON. A path without this prefix does not exist.
+    - A patient and a member of staff have separate accounts. "security" says whose token an address takes; for everyone
+      else it answers 404, as for anything out of their reach.
+    - Addresses under /organization need X-Organization-Id. It decides nothing by itself: the server checks each time that
+      the person works there.
+    - "examples" of an answer name all the error codes that the address can give with that status.
+    - Unknown fields of a request are ignored. Texts are trimmed, except passwords.
+    - Every answer has X-Request-Id, by which a fault can be found in the log, and "Cache-Control: no-store".
+    - All people, institutions, numbers and rates here are made up.
+
+servers: [{url: '/api/v1'}]
+
+paths:
+  /health:
+    get:
+      operationId: getHealth
+      summary: Whether the server answers
+      security: []
+      responses:
+        "200":
+          description: It does.
+          content:
+            application/json:
+              schema: {type: object, additionalProperties: false, required: [status], properties: {status: {const: ok}}}
+              examples: {ok: {value: {status: ok}}}
+        default: {$ref: '#/components/responses/Other'}
+
+  /ready:
+    get:
+      operationId: getReadiness
+      summary: Whether the server can work and is being looked after
+      description: For a monitor on the server itself. Everyone else gets 404.
+      security: []
+      responses:
+        "200":
+          description: All is well.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Readiness'}
+              examples:
+                ok:
+                  value:
+                    status: ok
+                    checks:
+                      database: ok
+                      wal_archiving: ok
+                      last_backup_age_seconds: ok
+                      last_audit_export_age_seconds: ok
+                      last_audit_flag_age_seconds: ok
+                      redis: ok
+                      queue_age_seconds: ok
+        "404": {$ref: '#/components/responses/NotFound'}
+        "503":
+          description: Something has failed. What could not be measured is "unknown".
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Readiness'}
+              examples:
+                no_backup:
+                  value:
+                    status: failed
+                    checks:
+                      database: ok
+                      wal_archiving: ok
+                      last_backup_age_seconds: failed
+                      last_audit_export_age_seconds: ok
+                      last_audit_flag_age_seconds: ok
+                      redis: ok
+                      queue_age_seconds: ok
+        default: {$ref: '#/components/responses/Other'}
+
+  /auth/register:
+    post:
+      operationId: register
+      summary: Begin the account of a patient
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [first_name, father_name, family_name, birth_date, sex, phone, username, password, channel, device_id]
+              properties:
+                first_name: {description: 'Letters of one script, 2 to 50.', type: string}
+                father_name: {description: As first_name., type: string}
+                family_name: {description: As first_name., type: string}
+                birth_date: {description: As 1990-05-31. Whoever opens an account is 16 or older., type: string}
+                sex: {type: string, enum: [male, female]}
+                phone: {description: 'A Libyan mobile number in any usual way of writing, also with Arabic digits.', type: string}
+                username: {description: '4 to 30 Latin letters, digits and underscores, beginning with a letter.', type: string}
+                email: {description: Needed if the channel is email., type: [string, 'null'], maxLength: 254}
+                password: {description: Without the phone or the username in it., type: string, minLength: 10, maxLength: 128}
+                channel: {description: Where the code goes., type: string, enum: [sms, email]}
+                device_id: {description: 'Made once by the application on this device, and kept.', type: string, format: uuid}
+            examples:
+              example:
+                value:
+                  first_name: تجربة
+                  father_name: الاختبار
+                  family_name: المثال
+                  birth_date: '1990-05-31'
+                  sex: female
+                  phone: '0910000001'
+                  username: test_user
+                  email: test@example.com
+                  password: example password
+                  channel: sms
+                  device_id: '01900000-0000-7000-8000-000000000090'
+      responses:
+        "202":
+          description: A code is on its way. If the phone or email that would get it belongs to a patient already, the answer is the same, and the owner is told.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Challenge'}
+              examples: {started: {value: {challenge_id: '01900000-0000-7000-8000-000000000020'}}}
+        "422":
+          description: Refused, and nothing is changed.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              examples:
+                validation_failed: {$ref: '#/components/examples/validation_failed'}
+                username_taken: {$ref: '#/components/examples/username_taken'}
+        "429": {$ref: '#/components/responses/TooManyRequests'}
+        "503": {$ref: '#/components/responses/DeliveryFailed'}
+        default: {$ref: '#/components/responses/Other'}
+
+  /auth/register/verify:
+    post:
+      operationId: verifyRegistration
+      summary: Finish the account with the code
+      description: 'A retry after a lost answer gets invalid_code, because a code works once: the account then exists, and the way on is to sign in.'
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [challenge_id, code]
+              properties: {challenge_id: {$ref: '#/components/schemas/Id'}, code: {description: 'Six digits, also Arabic ones.', type: string}}
+            examples: {example: {value: {challenge_id: '01900000-0000-7000-8000-000000000020', code: '000000'}}}
+      responses:
+        "201":
+          description: The account exists and is signed in.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [token, patient]
+                properties:
+                  token: {$ref: '#/components/schemas/Token'}
+                  patient:
+                    type: object
+                    additionalProperties: false
+                    required: [file_number]
+                    properties: {file_number: {$ref: '#/components/schemas/FileNumber'}}
+              examples:
+                created: {value: {token: '01900000-0000-7000-8000-000000000009|example-token', patient: {file_number: MDV-0000000000}}}
+        "422":
+          description: Refused, and nothing is changed.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              examples:
+                validation_failed: {$ref: '#/components/examples/validation_failed'}
+                invalid_code: {$ref: '#/components/examples/invalid_code'}
+                username_taken: {$ref: '#/components/examples/username_taken'}
+                contact_taken: {$ref: '#/components/examples/contact_taken'}
+        "429": {$ref: '#/components/responses/TooManyRequests'}
+        default: {$ref: '#/components/responses/Other'}
+
+  /auth/login:
+    post:
+      operationId: login
+      summary: Sign in
+      description: An earlier session of the same device ends.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [app, login, password, device_id]
+              properties:
+                app: {description: Which kind of account the application is for., type: string, enum: [patient, staff]}
+                login: {description: The verified phone or email., type: string, maxLength: 254}
+                password: {type: string, minLength: 1, maxLength: 128}
+                device_id: {description: 'Made once by the application on this device, and kept.', type: string, format: uuid}
+            examples:
+              example: {value: {app: patient, login: '0910000001', password: example password, device_id: '01900000-0000-7000-8000-000000000090'}}
+      responses:
+        "200":
+          description: 'Signed in. For staff it also says what comes next: "setup" to link an authenticator, or "verify" to type its code.'
+          content:
+            application/json:
+              schema:
+                anyOf:
+                  - {type: object, additionalProperties: false, required: [token], properties: {token: {$ref: '#/components/schemas/Token'}}}
+                  - type: object
+                    additionalProperties: false
+                    required: [token, two_factor]
+                    properties: {token: {$ref: '#/components/schemas/Token'}, two_factor: {type: string, enum: [setup, verify]}}
+              examples:
+                patient: {value: {token: '01900000-0000-7000-8000-000000000009|example-token'}}
+                staff: {value: {token: '01900000-0000-7000-8000-000000000009|example-token', two_factor: verify}}
+        "401":
+          description: Something is wrong. What it is, or whether there is such an account, is not said.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              examples: {invalid_login: {$ref: '#/components/examples/invalid_login'}}
+        "422": {$ref: '#/components/responses/ValidationFailed'}
+        "429": {$ref: '#/components/responses/TooManyRequests'}
+        default: {$ref: '#/components/responses/Other'}
+
+  /auth/recover:
+    post:
+      operationId: startRecovery
+      summary: Ask for a code to set a new password
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [app, login]
+              properties:
+                app: {description: Which kind of account the application is for., type: string, enum: [patient, staff]}
+                login: {description: A verified phone or email., type: string, maxLength: 254}
+            examples: {example: {value: {app: patient, login: '0910000001'}}}
+      responses:
+        "202":
+          description: The same for every login. A code goes out only if there is an account.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Challenge'}
+              examples: {started: {value: {challenge_id: '01900000-0000-7000-8000-000000000021'}}}
+        "422": {$ref: '#/components/responses/ValidationFailed'}
+        "429": {$ref: '#/components/responses/TooManyRequests'}
+        default: {$ref: '#/components/responses/Other'}
+
+  /auth/recover/complete:
+    post:
+      operationId: completeRecovery
+      summary: Set the new password
+      description: 'All sessions end, and there is no new one: sign in afterwards.'
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [app, challenge_id, code, password]
+              properties:
+                app: {description: Which kind of account the application is for., type: string, enum: [patient, staff]}
+                challenge_id: {$ref: '#/components/schemas/Id'}
+                code: {description: 'Six digits, also Arabic ones.', type: string}
+                password: {type: string, minLength: 10, maxLength: 128}
+            examples:
+              example: {value: {app: patient, challenge_id: '01900000-0000-7000-8000-000000000021', code: '000000', password: another example password}}
+      responses:
+        "204": {$ref: '#/components/responses/Done'}
+        "422":
+          description: Refused, and nothing is changed.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              examples:
+                validation_failed: {$ref: '#/components/examples/validation_failed'}
+                invalid_code: {$ref: '#/components/examples/invalid_code'}
+        "429": {$ref: '#/components/responses/TooManyRequests'}
+        default: {$ref: '#/components/responses/Other'}
+
+  /auth/invitation/accept:
+    post:
+      operationId: acceptInvitation
+      summary: Staff accept an invitation and set their password
+      description: 'There is no session yet: sign in afterwards.'
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token, password]
+              properties:
+                token: {description: 'From the message, however it is typed.', type: string, maxLength: 100}
+                password: {type: string, minLength: 10, maxLength: 128}
+            examples: {example: {value: {token: '00000-00000-00000-00000-00000', password: example password}}}
+      responses:
+        "204": {$ref: '#/components/responses/Done'}
+        "422":
+          description: Refused, and nothing is changed.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              examples:
+                validation_failed: {$ref: '#/components/examples/validation_failed'}
+                invalid_invitation: {$ref: '#/components/examples/invalid_invitation'}
+                contact_taken: {$ref: '#/components/examples/contact_taken'}
+        "429": {$ref: '#/components/responses/TooManyRequests'}
+        default: {$ref: '#/components/responses/Other'}
+
+  /auth/logout:
+    post:
+      operationId: logout
+      summary: End this session
+      security: [{patient: []}, {staffBeforeTwoFactor: []}]
+      responses:
+        "204": {$ref: '#/components/responses/Done'}
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "404": {$ref: '#/components/responses/NotFound'}
+        default: {$ref: '#/components/responses/Other'}
+
+  /auth/sessions:
+    get:
+      operationId: listSessions
+      summary: The open sessions of the own account, the newest first
+      security: [{patient: []}, {staff: []}]
+      responses:
+        "200":
+          description: The sessions.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [sessions]
+                properties: {sessions: {type: array, items: {$ref: '#/components/schemas/Session'}}}
+              examples:
+                two:
+                  value:
+                    sessions:
+                      - id: '01900000-0000-7000-8000-000000000009'
+                        device: Medova Example
+                        created_at: '2026-12-01T10:00:00Z'
+                        last_used_at: '2026-12-01T10:05:00Z'
+                        current: true
+                      - id: '01900000-0000-7000-8000-000000000008'
+                        device: null
+                        created_at: '2026-12-01T09:00:00Z'
+                        last_used_at: null
+                        current: false
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "403": {$ref: '#/components/responses/TwoFactorRequired'}
+        default: {$ref: '#/components/responses/Other'}
+
+  /auth/sessions/{id}:
+    parameters:
+      - {$ref: '#/components/parameters/id'}
+    delete:
+      operationId: endSession
+      summary: End one session
+      security: [{patient: []}, {staff: []}]
+      responses:
+        "204": {$ref: '#/components/responses/Done'}
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "403": {$ref: '#/components/responses/TwoFactorRequired'}
+        "404": {$ref: '#/components/responses/NotFound'}
+        default: {$ref: '#/components/responses/Other'}
+
+  /auth/password:
+    post:
+      operationId: changePassword
+      summary: Change the password
+      description: The other sessions end.
+      security: [{patient: []}, {staff: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [current, new]
+              properties:
+                current: {type: string, minLength: 1, maxLength: 128}
+                new: {description: Without the phone or the username in it., type: string, minLength: 10, maxLength: 128}
+            examples: {example: {value: {current: example password, new: another example password}}}
+      responses:
+        "204": {$ref: '#/components/responses/Done'}
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "403": {$ref: '#/components/responses/TwoFactorRequired'}
+        "422":
+          description: Refused, and nothing is changed.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              examples:
+                validation_failed: {$ref: '#/components/examples/validation_failed'}
+                wrong_password: {$ref: '#/components/examples/wrong_password'}
+                same_password: {$ref: '#/components/examples/same_password'}
+        "429": {$ref: '#/components/responses/TooManyRequests'}
+        default: {$ref: '#/components/responses/Other'}
+
+  /auth/contacts:
+    post:
+      operationId: startContact
+      summary: Confirm the phone or email, or replace it
+      security: [{patient: []}, {staff: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [channel, to, password]
+              properties:
+                channel: {type: string, enum: [sms, email]}
+                to: {description: The phone or the email., type: string}
+                password: {type: string, minLength: 1, maxLength: 128}
+            examples: {example: {value: {channel: email, to: 'new@example.com', password: example password}}}
+      responses:
+        "202":
+          description: A code is on its way to the new phone or email. If it belongs to another account, the answer is the same.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Challenge'}
+              examples: {started: {value: {challenge_id: '01900000-0000-7000-8000-000000000022'}}}
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "403": {$ref: '#/components/responses/TwoFactorRequired'}
+        "422":
+          description: Refused, and nothing is changed.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              examples:
+                validation_failed: {$ref: '#/components/examples/validation_failed'}
+                wrong_password: {$ref: '#/components/examples/wrong_password'}
+                contact_in_use: {$ref: '#/components/examples/contact_in_use'}
+        "429": {$ref: '#/components/responses/TooManyRequests'}
+        "503": {$ref: '#/components/responses/DeliveryFailed'}
+        default: {$ref: '#/components/responses/Other'}
+
+  /auth/contacts/verify:
+    post:
+      operationId: verifyContact
+      summary: Finish it with the code
+      description: If it takes the place of a verified one, the other sessions end.
+      security: [{patient: []}, {staff: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [challenge_id, code]
+              properties: {challenge_id: {$ref: '#/components/schemas/Id'}, code: {description: 'Six digits, also Arabic ones.', type: string}}
+            examples: {example: {value: {challenge_id: '01900000-0000-7000-8000-000000000020', code: '000000'}}}
+      responses:
+        "204": {$ref: '#/components/responses/Done'}
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "403": {$ref: '#/components/responses/TwoFactorRequired'}
+        "422":
+          description: Refused, and nothing is changed.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              examples:
+                validation_failed: {$ref: '#/components/examples/validation_failed'}
+                invalid_code: {$ref: '#/components/examples/invalid_code'}
+                contact_taken: {$ref: '#/components/examples/contact_taken'}
+        default: {$ref: '#/components/responses/Other'}
+
+  /auth/two-factor/setup:
+    post:
+      operationId: setUpTwoFactor
+      summary: Begin to link an authenticator
+      description: two_factor_required if one is in use and this session has not passed it.
+      security: [{staffBeforeTwoFactor: []}]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              required: []
+              properties: {password: {description: Needed to replace an authenticator that is in use., type: [string, 'null'], maxLength: 128}}
+            examples: {example: {value: {password: null}}}
+      responses:
+        "200":
+          description: What the authenticator needs, for a QR code. Nothing changes until it is confirmed.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [otpauth_url]
+                properties: {otpauth_url: {type: string, pattern: '^otpauth://totp/\S+$'}}
+              examples: {started: {value: {otpauth_url: 'otpauth://totp/Medova:EXAMPLE?secret=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&issuer=Medova'}}}
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "403": {$ref: '#/components/responses/TwoFactorRequired'}
+        "404": {$ref: '#/components/responses/NotFound'}
+        "422":
+          description: Refused, and nothing is changed.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              examples:
+                validation_failed: {$ref: '#/components/examples/validation_failed'}
+                wrong_password: {$ref: '#/components/examples/wrong_password'}
+        "429": {$ref: '#/components/responses/TooManyRequests'}
+        default: {$ref: '#/components/responses/Other'}
+
+  /auth/two-factor/confirm:
+    post:
+      operationId: confirmTwoFactor
+      summary: Put the new authenticator in use
+      security: [{staffBeforeTwoFactor: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code]
+              properties: {code: {description: The six digits of the authenticator., type: string, maxLength: 50}}
+            examples: {example: {value: {code: '000000'}}}
+      responses:
+        "200":
+          description: This session has passed the second step, and the others end. The recovery codes are shown only now; each works once.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [recovery_codes]
+                properties: {recovery_codes: {type: array, items: {type: string, pattern: '^[0-9A-Z]{5}-[0-9A-Z]{5}$'}, minItems: 10, maxItems: 10}}
+              examples:
+                confirmed:
+                  value:
+                    recovery_codes:
+                      - '00000-00000'
+                      - '00001-00000'
+                      - '00002-00000'
+                      - '00003-00000'
+                      - '00004-00000'
+                      - '00005-00000'
+                      - '00006-00000'
+                      - '00007-00000'
+                      - '00008-00000'
+                      - '00009-00000'
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "403": {$ref: '#/components/responses/TwoFactorRequired'}
+        "404": {$ref: '#/components/responses/NotFound'}
+        "422":
+          description: Refused, and nothing is changed.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              examples:
+                validation_failed: {$ref: '#/components/examples/validation_failed'}
+                invalid_code: {$ref: '#/components/examples/invalid_code'}
+        "429": {$ref: '#/components/responses/TooManyRequests'}
+        default: {$ref: '#/components/responses/Other'}
+
+  /auth/two-factor/verify:
+    post:
+      operationId: verifyTwoFactor
+      summary: Pass the second step of this session
+      security: [{staffBeforeTwoFactor: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [code]
+              properties: {code: {description: 'The six digits of the authenticator, or a recovery code.', type: string, maxLength: 50}}
+            examples: {example: {value: {code: '000000'}}}
+      responses:
+        "204": {$ref: '#/components/responses/Done'}
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "404": {$ref: '#/components/responses/NotFound'}
+        "422":
+          description: Refused, and nothing is changed.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              examples:
+                validation_failed: {$ref: '#/components/examples/validation_failed'}
+                invalid_code: {$ref: '#/components/examples/invalid_code'}
+        "429": {$ref: '#/components/responses/TooManyRequests'}
+        default: {$ref: '#/components/responses/Other'}
+
+  /auth/organizations:
+    get:
+      operationId: listOwnOrganizations
+      summary: Where the person works
+      security: [{staff: []}]
+      responses:
+        "200":
+          description: Suspended institutions too. Empty for someone who works in none.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [organizations]
+                properties: {organizations: {type: array, items: {$ref: '#/components/schemas/Workplace'}}}
+              examples:
+                one:
+                  value:
+                    organizations:
+                      - id: '01900000-0000-7000-8000-000000000001'
+                        name: مستشفى المثال
+                        type: hospital
+                        city: مدينة المثال
+                        status: active
+                        full_name: طبيب المثال
+                        roles: [{role: doctor, branch_id: null}]
+                none: {value: {organizations: []}}
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "403": {$ref: '#/components/responses/TwoFactorRequired'}
+        "404": {$ref: '#/components/responses/NotFound'}
+        default: {$ref: '#/components/responses/Other'}
+
+  /auth/organizations/{organization}:
+    parameters:
+      - {$ref: '#/components/parameters/organization'}
+    delete:
+      operationId: leaveOrganization
+      summary: Leave an institution
+      security: [{staff: []}]
+      responses:
+        "204": {$ref: '#/components/responses/Done'}
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "403": {$ref: '#/components/responses/TwoFactorRequired'}
+        "404": {$ref: '#/components/responses/NotFound'}
+        "422":
+          description: Refused, and nothing is changed.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              examples: {last_manager: {$ref: '#/components/examples/last_manager'}}
+        default: {$ref: '#/components/responses/Other'}
+
+  /me:
+    get:
+      operationId: getProfile
+      summary: The own account and file number
+      security: [{patient: []}]
+      responses:
+        "200":
+          description: The account.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Profile'}
+              examples:
+                patient:
+                  value:
+                    username: test_user
+                    phone: {masked: '+21891*****01', verified: true}
+                    email: {masked: 't***@example.com', verified: false}
+                    patient: {file_number: MDV-0000000000, first_name: تجربة, father_name: الاختبار, family_name: المثال}
+                no_email:
+                  value:
+                    username: test_user
+                    phone: {masked: '+21891*****01', verified: true}
+                    email: null
+                    patient: {file_number: MDV-0000000000, first_name: تجربة, father_name: الاختبار, family_name: المثال}
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "404": {$ref: '#/components/responses/NotFound'}
+        default: {$ref: '#/components/responses/Other'}
+
+  /me/consent-requests:
+    get:
+      operationId: listReceivedRequests
+      summary: Doctors who wait for an answer
+      security: [{patient: []}]
+      responses:
+        "200":
+          description: Only those that can still be answered, the newest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [requests]
+                properties: {requests: {type: array, items: {$ref: '#/components/schemas/ReceivedRequest'}}}
+              examples:
+                one:
+                  value:
+                    requests:
+                      - id: '01900000-0000-7000-8000-000000000010'
+                        doctor_name: طبيب المثال
+                        organization: مستشفى المثال
+                        branch: فرع المثال
+                        expires_at: '2026-12-01T10:15:00Z'
+                none: {value: {requests: []}}
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "404": {$ref: '#/components/responses/NotFound'}
+        default: {$ref: '#/components/responses/Other'}
+
+  /me/consent-requests/{consentRequest}/approve:
+    parameters:
+      - {$ref: '#/components/parameters/consentRequest'}
+    post:
+      operationId: approveRequest
+      summary: Agree
+      description: The doctor may open the record in that institution for 24 hours. The same answer again changes nothing and is no error, so it may be repeated.
+      security: [{patient: []}]
+      responses:
+        "204": {$ref: '#/components/responses/Done'}
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "404": {$ref: '#/components/responses/NotFound'}
+        "422":
+          description: Refused, and nothing is changed.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              examples:
+                request_expired: {$ref: '#/components/examples/request_expired'}
+                already_answered: {$ref: '#/components/examples/already_answered'}
+        default: {$ref: '#/components/responses/Other'}
+
+  /me/consent-requests/{consentRequest}/decline:
+    parameters:
+      - {$ref: '#/components/parameters/consentRequest'}
+    post:
+      operationId: declineRequest
+      summary: Refuse
+      description: The doctor learns that the patient has refused. The same answer again changes nothing and is no error, so it may be repeated.
+      security: [{patient: []}]
+      responses:
+        "204": {$ref: '#/components/responses/Done'}
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "404": {$ref: '#/components/responses/NotFound'}
+        "422":
+          description: Refused, and nothing is changed.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              examples:
+                request_expired: {$ref: '#/components/examples/request_expired'}
+                already_answered: {$ref: '#/components/examples/already_answered'}
+        default: {$ref: '#/components/responses/Other'}
+
+  /me/consents:
+    get:
+      operationId: listGivenConsents
+      summary: Who may see the record, and who could
+      security: [{patient: []}]
+      responses:
+        "200":
+          description: The latest 50, the active ones first.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [consents]
+                properties: {consents: {type: array, items: {$ref: '#/components/schemas/GivenConsent'}, maxItems: 50}}
+              examples:
+                two:
+                  value:
+                    consents:
+                      - id: '01900000-0000-7000-8000-000000000011'
+                        doctor_name: طبيب المثال
+                        organization: مستشفى المثال
+                        branch: null
+                        status: active
+                        granted_at: '2026-12-01T10:05:00Z'
+                        expires_at: '2026-12-02T10:05:00Z'
+                        revoked_at: null
+                      - id: '01900000-0000-7000-8000-000000000012'
+                        doctor_name: طبيب المثال
+                        organization: مستشفى المثال
+                        branch: null
+                        status: revoked
+                        granted_at: '2026-12-01T10:05:00Z'
+                        expires_at: '2026-12-02T10:05:00Z'
+                        revoked_at: '2026-12-01T11:00:00Z'
+                none: {value: {consents: []}}
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "404": {$ref: '#/components/responses/NotFound'}
+        default: {$ref: '#/components/responses/Other'}
+
+  /me/consents/{consent}:
+    parameters:
+      - {$ref: '#/components/parameters/consent'}
+    delete:
+      operationId: revokeConsent
+      summary: Take a consent back
+      description: All consents of that doctor in that institution end at once. Again is no error.
+      security: [{patient: []}]
+      responses:
+        "204": {$ref: '#/components/responses/Done'}
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "404": {$ref: '#/components/responses/NotFound'}
+        default: {$ref: '#/components/responses/Other'}
+
+  /me/allergies:
+    get:
+      operationId: listOwnAllergies
+      summary: The own allergies
+      security: [{patient: []}]
+      responses:
+        "200":
+          description: All entries, with those of doctors.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Allergies'}
+              examples:
+                listed:
+                  value:
+                    status: listed
+                    allergies:
+                      - id: '01900000-0000-7000-8000-000000000051'
+                        substance: غبار الاختبار
+                        reaction: null
+                        source: doctor
+                        author: طبيب المثال
+                        organization: مستشفى المثال
+                        recorded_at: '2026-12-01T09:30:00Z'
+                        can_withdraw: false
+                      - id: '01900000-0000-7000-8000-000000000050'
+                        substance: مادة المثال
+                        reaction: طفح
+                        source: patient
+                        author: null
+                        organization: null
+                        recorded_at: '2026-12-01T09:00:00Z'
+                        can_withdraw: true
+                    none_known: []
+                    withdrawn_total: 2
+                    withdrawn:
+                      - id: '01900000-0000-7000-8000-000000000053'
+                        kind: allergy
+                        substance: مادة سابقة
+                        reaction: null
+                        source: doctor
+                        author: طبيب المثال
+                        organization: مستشفى المثال
+                        recorded_at: '2026-12-01T08:00:00Z'
+                        withdrawn_at: '2026-12-01T08:30:00Z'
+                        withdrawn_by: doctor
+                        can_withdraw: false
+                      - id: '01900000-0000-7000-8000-000000000054'
+                        kind: none_known
+                        source: patient
+                        author: null
+                        organization: null
+                        recorded_at: '2026-12-01T07:00:00Z'
+                        withdrawn_at: '2026-12-01T08:00:00Z'
+                        withdrawn_by: doctor
+                        can_withdraw: false
+                none_known:
+                  value:
+                    status: none_known
+                    allergies: []
+                    none_known:
+                      - id: '01900000-0000-7000-8000-000000000052'
+                        source: patient
+                        author: null
+                        organization: null
+                        recorded_at: '2026-12-01T09:00:00Z'
+                        can_withdraw: true
+                    withdrawn_total: 0
+                    withdrawn: []
+                not_recorded: {value: {status: not_recorded, allergies: [], none_known: [], withdrawn_total: 0, withdrawn: []}}
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "404": {$ref: '#/components/responses/NotFound'}
+        default: {$ref: '#/components/responses/Other'}
+    post:
+      operationId: addOwnAllergy
+      summary: Add an allergy, or correct an own entry
+      security: [{patient: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [substance]
+              properties:
+                substance: {type: string, minLength: 2}
+                reaction: {type: [string, 'null']}
+                replaces:
+                  description: 'An own entry that this one corrects: it is withdrawn at the same moment.'
+                  type: [string, 'null']
+                  format: uuid
+            examples: {example: {value: {substance: غبار الاختبار, reaction: عطاس}}}
+      responses:
+        "201":
+          description: Added. A statement that none is known has ended.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Created'}
+              examples: {added: {value: {id: '01900000-0000-7000-8000-000000000050'}}}
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "404": {$ref: '#/components/responses/NotFound'}
+        "422":
+          description: Refused, and nothing is changed.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              examples:
+                validation_failed: {$ref: '#/components/examples/validation_failed'}
+                not_your_entry: {$ref: '#/components/examples/not_your_entry'}
+                already_withdrawn: {$ref: '#/components/examples/already_withdrawn'}
+                already_recorded: {$ref: '#/components/examples/already_recorded'}
+                too_many_allergies: {$ref: '#/components/examples/too_many_allergies'}
+        "429": {$ref: '#/components/responses/TooManyRequests'}
+        default: {$ref: '#/components/responses/Other'}
+
+  /me/allergies/none-known:
+    post:
+      operationId: stateOwnNoneKnown
+      summary: State that no allergy is known
+      security: [{patient: []}]
+      responses:
+        "201":
+          description: Stated.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Created'}
+              examples: {stated: {value: {id: '01900000-0000-7000-8000-000000000052'}}}
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "404": {$ref: '#/components/responses/NotFound'}
+        "422":
+          description: Refused, and nothing is changed.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              examples:
+                allergies_recorded: {$ref: '#/components/examples/allergies_recorded'}
+                already_recorded: {$ref: '#/components/examples/already_recorded'}
+                too_many_allergies: {$ref: '#/components/examples/too_many_allergies'}
+        "429": {$ref: '#/components/responses/TooManyRequests'}
+        default: {$ref: '#/components/responses/Other'}
+
+  /me/allergies/{allergy}:
+    parameters:
+      - {$ref: '#/components/parameters/allergy'}
+    delete:
+      operationId: withdrawOwnAllergy
+      summary: Withdraw an own entry
+      security: [{patient: []}]
+      responses:
+        "200":
+          description: Withdrawn, or it was already. The message tells whether doctors still see it.
+          content:
+            application/json:
+              schema: {type: object, additionalProperties: false, required: [message], properties: {message: {type: string, minLength: 1}}}
+              examples: {allergy: {value: {message: سُحب التسجيل. يبقى ظاهرًا، مع تاريخ سحبه، لكل طبيب توافق على فتح ملفك، حتى يسألك عنه عند الحاجة.}}}
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "404": {$ref: '#/components/responses/NotFound'}
+        "422":
+          description: Refused, and nothing is changed.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              examples: {not_your_entry: {$ref: '#/components/examples/not_your_entry'}}
+        "429": {$ref: '#/components/responses/TooManyRequests'}
+        default: {$ref: '#/components/responses/Other'}
+
+  /me/access-log:
+    get:
+      operationId: listAccess
+      summary: Who has opened the record
+      security: [{patient: []}]
+      parameters:
+        - {$ref: '#/components/parameters/Before'}
+      responses:
+        "200":
+          description: The newest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [entries, next]
+                properties: {entries: {type: array, items: {$ref: '#/components/schemas/AccessEntry'}}, next: {$ref: '#/components/schemas/Next'}}
+              examples:
+                last_page:
+                  value:
+                    entries: [{at: '2026-12-01T10:06:00Z', doctor_name: طبيب المثال, organization: مستشفى المثال, action: اطلع على الحساسية}]
+                    next: null
+                more:
+                  value:
+                    entries: [{at: '2026-12-01T10:06:00Z', doctor_name: طبيب المثال, organization: مستشفى المثال, action: أضاف حساسية إلى ملفك}]
+                    next: '01900000-0000-7000-8000-000000000080'
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "404": {$ref: '#/components/responses/NotFound'}
+        "422": {$ref: '#/components/responses/ValidationFailed'}
+        default: {$ref: '#/components/responses/Other'}
+
+  /organization:
+    get:
+      operationId: getOrganization
+      summary: The institution where the person acts now
+      security: [{staff: [manager]}, {staff: [reception]}, {staff: [doctor]}, {staff: [laboratory]}, {staff: [pharmacist]}]
+      parameters:
+        - {$ref: '#/components/parameters/OrganizationId'}
+      responses:
+        "200":
+          description: The institution and its branches.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [id, name, type, city, branches]
+                properties:
+                  id: {$ref: '#/components/schemas/Id'}
+                  name: {type: string, minLength: 1}
+                  type: {$ref: '#/components/schemas/OrganizationType'}
+                  city: {type: string, minLength: 1}
+                  branches: {type: array, items: {$ref: '#/components/schemas/Branch'}}
+              examples:
+                one:
+                  value:
+                    id: '01900000-0000-7000-8000-000000000001'
+                    name: مستشفى المثال
+                    type: hospital
+                    city: مدينة المثال
+                    branches: [{id: '01900000-0000-7000-8000-000000000002', name: فرع المثال}]
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "403": {$ref: '#/components/responses/TwoFactorRequired'}
+        "404": {$ref: '#/components/responses/NotFound'}
+        "422": {$ref: '#/components/responses/OrganizationRequired'}
+        default: {$ref: '#/components/responses/Other'}
+
+  /organization/contracts:
+    get:
+      operationId: listOwnContracts
+      summary: The contracts of the institution, the latest first
+      security: [{staff: [manager]}]
+      parameters:
+        - {$ref: '#/components/parameters/OrganizationId'}
+      responses:
+        "200":
+          description: The contracts and their rates.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [contracts]
+                properties: {contracts: {type: array, items: {$ref: '#/components/schemas/Contract'}}}
+              examples:
+                one:
+                  value:
+                    contracts:
+                      - id: '01900000-0000-7000-8000-000000000040'
+                        reference: EXAMPLE-1
+                        signed_on: '2026-01-10'
+                        starts_on: '2026-02-01'
+                        ends_on: null
+                        rates: {consultation: 1111, laboratory: 2222}
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "403": {$ref: '#/components/responses/TwoFactorRequired'}
+        "404": {$ref: '#/components/responses/NotFound'}
+        "422": {$ref: '#/components/responses/OrganizationRequired'}
+        default: {$ref: '#/components/responses/Other'}
+
+  /organization/branches:
+    post:
+      operationId: addBranch
+      summary: Add a branch
+      security: [{staff: [manager]}]
+      parameters:
+        - {$ref: '#/components/parameters/OrganizationId'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, required: [name], properties: {name: {type: string, minLength: 2}}}
+            examples: {example: {value: {name: فرع المثال}}}
+      responses:
+        "201":
+          description: The branch.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Branch'}
+              examples: {branch: {value: {id: '01900000-0000-7000-8000-000000000002', name: فرع المثال}}}
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "403": {$ref: '#/components/responses/TwoFactorRequired'}
+        "404": {$ref: '#/components/responses/NotFound'}
+        "422":
+          description: Refused, and nothing is changed.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              examples:
+                organization_required: {$ref: '#/components/examples/organization_required'}
+                validation_failed: {$ref: '#/components/examples/validation_failed'}
+                branch_exists: {$ref: '#/components/examples/branch_exists'}
+        default: {$ref: '#/components/responses/Other'}
+
+  /organization/branches/{branch}:
+    parameters:
+      - {$ref: '#/components/parameters/branch'}
+    patch:
+      operationId: renameBranch
+      summary: Rename a branch
+      security: [{staff: [manager]}]
+      parameters:
+        - {$ref: '#/components/parameters/OrganizationId'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, required: [name], properties: {name: {type: string, minLength: 2}}}
+            examples: {example: {value: {name: فرع المثال}}}
+      responses:
+        "200":
+          description: The branch.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Branch'}
+              examples: {branch: {value: {id: '01900000-0000-7000-8000-000000000002', name: فرع المثال}}}
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "403": {$ref: '#/components/responses/TwoFactorRequired'}
+        "404": {$ref: '#/components/responses/NotFound'}
+        "422":
+          description: Refused, and nothing is changed.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              examples:
+                organization_required: {$ref: '#/components/examples/organization_required'}
+                validation_failed: {$ref: '#/components/examples/validation_failed'}
+                branch_exists: {$ref: '#/components/examples/branch_exists'}
+        default: {$ref: '#/components/responses/Other'}
+
+  /organization/staff:
+    get:
+      operationId: listStaff
+      summary: Who works here, the newest first
+      security: [{staff: [manager]}]
+      parameters:
+        - {$ref: '#/components/parameters/OrganizationId'}
+        - {$ref: '#/components/parameters/Before'}
+      responses:
+        "200":
+          description: One entry for each role.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [staff, next]
+                properties: {staff: {type: array, items: {$ref: '#/components/schemas/StaffMember'}}, next: {$ref: '#/components/schemas/Next'}}
+              examples:
+                last_page:
+                  value:
+                    staff:
+                      - {id: '01900000-0000-7000-8000-000000000030', full_name: موظف المثال, phone: '+21891*****01', role: reception, branch_id: null}
+                    next: null
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "403": {$ref: '#/components/responses/TwoFactorRequired'}
+        "404": {$ref: '#/components/responses/NotFound'}
+        "422":
+          description: Refused, and nothing is changed.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              examples:
+                organization_required: {$ref: '#/components/examples/organization_required'}
+                validation_failed: {$ref: '#/components/examples/validation_failed'}
+        default: {$ref: '#/components/responses/Other'}
+    post:
+      operationId: addStaff
+      summary: Give someone a role here
+      security: [{staff: [manager]}]
+      parameters:
+        - {$ref: '#/components/parameters/OrganizationId'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [phone, full_name, role]
+              properties:
+                phone: {description: 'A Libyan mobile number in any usual way of writing, also with Arabic digits.', type: string}
+                full_name: {description: 'Letters of one script, up to 120.', type: string}
+                role: {description: One that this type of institution has., type: string, enum: [reception, doctor, laboratory, pharmacist]}
+                branch_id: {type: [string, 'null'], format: uuid}
+            examples: {example: {value: {phone: '0910000001', full_name: موظف المثال, role: reception}}}
+      responses:
+        "201":
+          description: Added. The answer is the same whether or not the person has an account.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/StaffMember'}
+              examples:
+                added:
+                  value: {id: '01900000-0000-7000-8000-000000000030', full_name: موظف المثال, phone: '+21891*****01', role: reception, branch_id: null}
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "403": {$ref: '#/components/responses/TwoFactorRequired'}
+        "404": {$ref: '#/components/responses/NotFound'}
+        "422":
+          description: Refused, and nothing is changed.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              examples:
+                organization_required: {$ref: '#/components/examples/organization_required'}
+                validation_failed: {$ref: '#/components/examples/validation_failed'}
+                own_membership: {$ref: '#/components/examples/own_membership'}
+                already_has_role: {$ref: '#/components/examples/already_has_role'}
+        "429": {$ref: '#/components/responses/TooManyRequests'}
+        default: {$ref: '#/components/responses/Other'}
+
+  /organization/staff/{membership}:
+    parameters:
+      - {$ref: '#/components/parameters/membership'}
+    patch:
+      operationId: renameStaff
+      summary: Correct the name of someone else here
+      security: [{staff: [manager]}]
+      parameters:
+        - {$ref: '#/components/parameters/OrganizationId'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, required: [full_name], properties: {full_name: {description: 'Letters of one script, up to 120.', type: string}}}
+            examples: {example: {value: {full_name: موظف المثال}}}
+      responses:
+        "200":
+          description: With the new name, which all roles of the person here have.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/StaffMember'}
+              examples:
+                renamed:
+                  value: {id: '01900000-0000-7000-8000-000000000030', full_name: موظف المثال, phone: '+21891*****01', role: reception, branch_id: null}
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "403": {$ref: '#/components/responses/TwoFactorRequired'}
+        "404": {$ref: '#/components/responses/NotFound'}
+        "422":
+          description: Refused, and nothing is changed.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              examples:
+                organization_required: {$ref: '#/components/examples/organization_required'}
+                validation_failed: {$ref: '#/components/examples/validation_failed'}
+                own_membership: {$ref: '#/components/examples/own_membership'}
+        default: {$ref: '#/components/responses/Other'}
+    delete:
+      operationId: removeStaff
+      summary: End a role here
+      description: The role of the manager only Medova can end.
+      security: [{staff: [manager]}]
+      parameters:
+        - {$ref: '#/components/parameters/OrganizationId'}
+      responses:
+        "204": {$ref: '#/components/responses/Done'}
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "403": {$ref: '#/components/responses/TwoFactorRequired'}
+        "404": {$ref: '#/components/responses/NotFound'}
+        "422":
+          description: Refused, and nothing is changed.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              examples:
+                organization_required: {$ref: '#/components/examples/organization_required'}
+                own_membership: {$ref: '#/components/examples/own_membership'}
+        default: {$ref: '#/components/responses/Other'}
+
+  /organization/staff/{membership}/invitation:
+    parameters:
+      - {$ref: '#/components/parameters/membership'}
+    post:
+      operationId: inviteStaff
+      summary: Send the invitation again
+      security: [{staff: [manager]}]
+      parameters:
+        - {$ref: '#/components/parameters/OrganizationId'}
+      responses:
+        "202": {description: Without content. The same if there is nothing left to accept.}
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "403": {$ref: '#/components/responses/TwoFactorRequired'}
+        "404": {$ref: '#/components/responses/NotFound'}
+        "422": {$ref: '#/components/responses/OrganizationRequired'}
+        "429": {$ref: '#/components/responses/TooManyRequests'}
+        default: {$ref: '#/components/responses/Other'}
+
+  /organization/consent-requests:
+    post:
+      operationId: askForConsent
+      summary: Ask a patient to open the record
+      security: [{staff: [doctor]}]
+      parameters:
+        - {$ref: '#/components/parameters/OrganizationId'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [file_number]
+              properties:
+                file_number: {description: 'However it is typed: also with spaces, Arabic digits or without MDV.', type: string, maxLength: 50}
+            examples: {example: {value: {file_number: MDV-0000000000}}}
+      responses:
+        "202":
+          description: The same whether or not anyone has this number. The patient finds the request in the application. An earlier one for the same number that is still open is over.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [request_id, expires_at]
+                properties: {request_id: {$ref: '#/components/schemas/Id'}, expires_at: {$ref: '#/components/schemas/Time'}}
+              examples: {asked: {value: {request_id: '01900000-0000-7000-8000-000000000010', expires_at: '2026-12-01T10:15:00Z'}}}
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "403": {$ref: '#/components/responses/TwoFactorRequired'}
+        "404": {$ref: '#/components/responses/NotFound'}
+        "422":
+          description: Refused, and nothing is changed.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              examples:
+                organization_required: {$ref: '#/components/examples/organization_required'}
+                validation_failed: {$ref: '#/components/examples/validation_failed'}
+                invalid_file_number: {$ref: '#/components/examples/invalid_file_number'}
+        "429": {$ref: '#/components/responses/TooManyRequests'}
+        default: {$ref: '#/components/responses/Other'}
+    get:
+      operationId: listAskedRequests
+      summary: The own requests that are of use now
+      description: To find them again after the application was closed or loaded again. Nothing in it tells whether the file number of a pending one exists.
+      security: [{staff: [doctor]}]
+      parameters:
+        - {$ref: '#/components/parameters/OrganizationId'}
+      responses:
+        "200":
+          description: Those of this doctor in this institution that are pending, or approved with a consent that is still active, the newest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [requests]
+                properties: {requests: {type: array, items: {$ref: '#/components/schemas/OpenRequest'}, maxItems: 500}}
+              examples:
+                two:
+                  value:
+                    requests:
+                      - id: '01900000-0000-7000-8000-000000000013'
+                        status: pending
+                        expires_at: '2026-12-01T10:15:00Z'
+                        patient: null
+                        consent_expires_at: null
+                      - id: '01900000-0000-7000-8000-000000000010'
+                        status: approved
+                        expires_at: '2026-12-01T10:15:00Z'
+                        patient: {id: '01900000-0000-7000-8000-000000000003', name: تجربة الاختبار المثال}
+                        consent_expires_at: '2026-12-02T10:05:00Z'
+                none: {value: {requests: []}}
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "403": {$ref: '#/components/responses/TwoFactorRequired'}
+        "404": {$ref: '#/components/responses/NotFound'}
+        "422": {$ref: '#/components/responses/OrganizationRequired'}
+        default: {$ref: '#/components/responses/Other'}
+
+  /organization/consent-requests/{consentRequest}:
+    parameters:
+      - {$ref: '#/components/parameters/consentRequest'}
+    get:
+      operationId: getAskedRequest
+      summary: One own request, to wait for the answer
+      security: [{staff: [doctor]}]
+      parameters:
+        - {$ref: '#/components/parameters/OrganizationId'}
+      responses:
+        "200":
+          description: The request as it is now.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/AskedRequest'}
+              examples:
+                pending: {value: {status: pending, expires_at: '2026-12-01T10:15:00Z', patient: null, consent_expires_at: null}}
+                approved:
+                  value:
+                    status: approved
+                    expires_at: '2026-12-01T10:15:00Z'
+                    patient: {id: '01900000-0000-7000-8000-000000000003', name: تجربة الاختبار المثال}
+                    consent_expires_at: '2026-12-02T10:05:00Z'
+                declined: {value: {status: declined, expires_at: '2026-12-01T10:15:00Z', patient: null, consent_expires_at: null}}
+                expired: {value: {status: expired, expires_at: '2026-12-01T10:15:00Z', patient: null, consent_expires_at: null}}
+                revoked: {value: {status: approved, expires_at: '2026-12-01T10:15:00Z', patient: null, consent_expires_at: null}}
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "403": {$ref: '#/components/responses/TwoFactorRequired'}
+        "404": {$ref: '#/components/responses/NotFound'}
+        "422": {$ref: '#/components/responses/OrganizationRequired'}
+        default: {$ref: '#/components/responses/Other'}
+
+  /organization/patients/{patient}/allergies:
+    parameters:
+      - {$ref: '#/components/parameters/patient'}
+    get:
+      operationId: listAllergies
+      summary: The allergies of a patient
+      security: [{staff: [doctor]}]
+      parameters:
+        - {$ref: '#/components/parameters/OrganizationId'}
+      responses:
+        "200":
+          description: Allergies that were withdrawn are here too, but not statements that none is known. The patient sees that they were read.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Allergies'}
+              examples:
+                listed:
+                  value:
+                    status: listed
+                    allergies:
+                      - id: '01900000-0000-7000-8000-000000000051'
+                        substance: غبار الاختبار
+                        reaction: null
+                        source: doctor
+                        author: طبيب المثال
+                        organization: مستشفى المثال
+                        recorded_at: '2026-12-01T09:30:00Z'
+                        can_withdraw: true
+                      - id: '01900000-0000-7000-8000-000000000050'
+                        substance: مادة المثال
+                        reaction: طفح
+                        source: patient
+                        author: null
+                        organization: null
+                        recorded_at: '2026-12-01T09:00:00Z'
+                        can_withdraw: false
+                    none_known: []
+                    withdrawn_total: 1
+                    withdrawn:
+                      - id: '01900000-0000-7000-8000-000000000053'
+                        kind: allergy
+                        substance: مادة سابقة
+                        reaction: null
+                        source: doctor
+                        author: طبيب المثال
+                        organization: مستشفى المثال
+                        recorded_at: '2026-12-01T08:00:00Z'
+                        withdrawn_at: '2026-12-01T08:30:00Z'
+                        withdrawn_by: doctor
+                        can_withdraw: false
+                none_known:
+                  value:
+                    status: none_known
+                    allergies: []
+                    none_known:
+                      - id: '01900000-0000-7000-8000-000000000052'
+                        source: patient
+                        author: null
+                        organization: null
+                        recorded_at: '2026-12-01T09:00:00Z'
+                        can_withdraw: false
+                    withdrawn_total: 0
+                    withdrawn: []
+                not_recorded: {value: {status: not_recorded, allergies: [], none_known: [], withdrawn_total: 0, withdrawn: []}}
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "403": {$ref: '#/components/responses/TwoFactorRequired'}
+        "404":
+          description: Not there, or the record is closed. Which patients exist is not said.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              examples:
+                not_found: {$ref: '#/components/examples/not_found'}
+                record_closed: {$ref: '#/components/examples/record_closed'}
+                consent_ended: {$ref: '#/components/examples/consent_ended'}
+        "422": {$ref: '#/components/responses/OrganizationRequired'}
+        "429": {$ref: '#/components/responses/TooManyRequests'}
+        default: {$ref: '#/components/responses/Other'}
+    post:
+      operationId: addAllergy
+      summary: Add an allergy, or correct an own entry
+      security: [{staff: [doctor]}]
+      parameters:
+        - {$ref: '#/components/parameters/OrganizationId'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [substance]
+              properties:
+                substance: {type: string, minLength: 2}
+                reaction: {type: [string, 'null']}
+                replaces:
+                  description: 'An own entry that this one corrects: it is withdrawn at the same moment.'
+                  type: [string, 'null']
+                  format: uuid
+            examples: {example: {value: {substance: غبار الاختبار, reaction: عطاس}}}
+      responses:
+        "201":
+          description: Added. A statement that none is known has ended.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Created'}
+              examples: {added: {value: {id: '01900000-0000-7000-8000-000000000051'}}}
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "403": {$ref: '#/components/responses/TwoFactorRequired'}
+        "404":
+          description: Not there, or the record is closed. Which patients exist is not said.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              examples:
+                not_found: {$ref: '#/components/examples/not_found'}
+                record_closed: {$ref: '#/components/examples/record_closed'}
+                consent_ended: {$ref: '#/components/examples/consent_ended'}
+        "422":
+          description: Refused, and nothing is changed.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              examples:
+                organization_required: {$ref: '#/components/examples/organization_required'}
+                validation_failed: {$ref: '#/components/examples/validation_failed'}
+                not_your_entry: {$ref: '#/components/examples/not_your_entry'}
+                already_withdrawn: {$ref: '#/components/examples/already_withdrawn'}
+                already_recorded: {$ref: '#/components/examples/already_recorded'}
+        "429": {$ref: '#/components/responses/TooManyRequests'}
+        default: {$ref: '#/components/responses/Other'}
+
+  /organization/patients/{patient}/allergies/none-known:
+    parameters:
+      - {$ref: '#/components/parameters/patient'}
+    post:
+      operationId: stateNoneKnown
+      summary: State that no allergy is known
+      security: [{staff: [doctor]}]
+      parameters:
+        - {$ref: '#/components/parameters/OrganizationId'}
+      responses:
+        "201":
+          description: Stated.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Created'}
+              examples: {stated: {value: {id: '01900000-0000-7000-8000-000000000052'}}}
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "403": {$ref: '#/components/responses/TwoFactorRequired'}
+        "404":
+          description: Not there, or the record is closed. Which patients exist is not said.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              examples:
+                not_found: {$ref: '#/components/examples/not_found'}
+                record_closed: {$ref: '#/components/examples/record_closed'}
+                consent_ended: {$ref: '#/components/examples/consent_ended'}
+        "422":
+          description: Refused, and nothing is changed.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              examples:
+                organization_required: {$ref: '#/components/examples/organization_required'}
+                allergies_recorded: {$ref: '#/components/examples/allergies_recorded'}
+                already_recorded: {$ref: '#/components/examples/already_recorded'}
+        "429": {$ref: '#/components/responses/TooManyRequests'}
+        default: {$ref: '#/components/responses/Other'}
+
+  /organization/patients/{patient}/allergies/{allergy}:
+    parameters:
+      - {$ref: '#/components/parameters/patient'}
+      - {$ref: '#/components/parameters/allergy'}
+    delete:
+      operationId: withdrawAllergy
+      summary: Withdraw an own entry
+      description: Again is no error.
+      security: [{staff: [doctor]}]
+      parameters:
+        - {$ref: '#/components/parameters/OrganizationId'}
+      responses:
+        "204": {$ref: '#/components/responses/Done'}
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "403": {$ref: '#/components/responses/TwoFactorRequired'}
+        "404":
+          description: Not there, or the record is closed. Which patients exist is not said.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              examples:
+                not_found: {$ref: '#/components/examples/not_found'}
+                record_closed: {$ref: '#/components/examples/record_closed'}
+                consent_ended: {$ref: '#/components/examples/consent_ended'}
+        "422":
+          description: Refused, and nothing is changed.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              examples:
+                organization_required: {$ref: '#/components/examples/organization_required'}
+                not_your_entry: {$ref: '#/components/examples/not_your_entry'}
+        "429": {$ref: '#/components/responses/TooManyRequests'}
+        default: {$ref: '#/components/responses/Other'}
+
+  /admin/platform-staff:
+    get:
+      operationId: listPlatformStaff
+      summary: Who works for Medova
+      security: [{staff: [administrator]}]
+      responses:
+        "200":
+          description: The first one first.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [staff]
+                properties: {staff: {type: array, items: {$ref: '#/components/schemas/PlatformPerson'}}}
+              examples:
+                one:
+                  value:
+                    staff:
+                      - id: '01900000-0000-7000-8000-000000000060'
+                        phone: '+218910000003'
+                        email: test@example.com
+                        accepted: false
+                        roles: [support]
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "403": {$ref: '#/components/responses/TwoFactorRequired'}
+        "404": {$ref: '#/components/responses/NotFound'}
+        default: {$ref: '#/components/responses/Other'}
+    post:
+      operationId: addPlatformStaff
+      summary: Give someone a role at Medova
+      security: [{staff: [administrator]}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [phone, role]
+              properties:
+                phone: {description: 'A Libyan mobile number in any usual way of writing, also with Arabic digits.', type: string}
+                email: {type: [string, 'null'], maxLength: 254}
+                role: {$ref: '#/components/schemas/PlatformRole'}
+            examples: {example: {value: {phone: '0910000003', email: 'test@example.com', role: support}}}
+      responses:
+        "201":
+          description: The person with all roles.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [id, phone, email, accepted, roles, invitation_sent]
+                properties:
+                  id: {$ref: '#/components/schemas/Id'}
+                  phone: {$ref: '#/components/schemas/Phone'}
+                  email: {type: [string, 'null'], minLength: 1}
+                  accepted: {type: boolean}
+                  roles: {type: array, items: {$ref: '#/components/schemas/PlatformRole'}, minItems: 1}
+                  invitation_sent:
+                    description: False if the message could not go out. The change is saved all the same, and the invitation can be sent again.
+                    type: boolean
+              examples:
+                added:
+                  value:
+                    id: '01900000-0000-7000-8000-000000000060'
+                    phone: '+218910000003'
+                    email: test@example.com
+                    accepted: false
+                    roles: [support]
+                    invitation_sent: true
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "403": {$ref: '#/components/responses/TwoFactorRequired'}
+        "404": {$ref: '#/components/responses/NotFound'}
+        "422": {$ref: '#/components/responses/ValidationFailed'}
+        default: {$ref: '#/components/responses/Other'}
+
+  /admin/platform-staff/{user}/roles/{role}:
+    parameters:
+      - {$ref: '#/components/parameters/user'}
+      - {$ref: '#/components/parameters/role'}
+    delete:
+      operationId: removePlatformRole
+      summary: End a role at Medova
+      security: [{staff: [administrator]}]
+      responses:
+        "204": {$ref: '#/components/responses/Done'}
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "403": {$ref: '#/components/responses/TwoFactorRequired'}
+        "404": {$ref: '#/components/responses/NotFound'}
+        "422":
+          description: Refused, and nothing is changed.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              examples: {last_administrator: {$ref: '#/components/examples/last_administrator'}}
+        default: {$ref: '#/components/responses/Other'}
+
+  /admin/platform-staff/{user}/two-factor/reset:
+    parameters:
+      - {$ref: '#/components/parameters/user'}
+    post:
+      operationId: resetPlatformStaff
+      summary: For someone of Medova who lost the authenticator
+      security: [{staff: [administrator]}]
+      responses:
+        "200":
+          description: All sessions have ended, and the password and the authenticator are gone. The person begins again with an invitation.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/InvitationSent'}
+              examples: {sent: {value: {invitation_sent: true}}}
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "403": {$ref: '#/components/responses/TwoFactorRequired'}
+        "404": {$ref: '#/components/responses/NotFound'}
+        "422":
+          description: Refused, and nothing is changed.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              examples: {own_two_factor: {$ref: '#/components/examples/own_two_factor'}}
+        default: {$ref: '#/components/responses/Other'}
+
+  /admin/platform-staff/{user}/invitation:
+    parameters:
+      - {$ref: '#/components/parameters/user'}
+    post:
+      operationId: invitePlatformStaff
+      summary: Send the invitation again
+      security: [{staff: [administrator]}]
+      responses:
+        "204": {$ref: '#/components/responses/Done'}
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "403": {$ref: '#/components/responses/TwoFactorRequired'}
+        "404": {$ref: '#/components/responses/NotFound'}
+        "422":
+          description: Refused, and nothing is changed.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              examples: {already_accepted: {$ref: '#/components/examples/already_accepted'}}
+        "429": {$ref: '#/components/responses/TooManyRequests'}
+        "503": {$ref: '#/components/responses/DeliveryFailed'}
+        default: {$ref: '#/components/responses/Other'}
+
+  /admin/security-alerts:
+    get:
+      operationId: listSecurityAlerts
+      summary: What the watch on the audit has found
+      security: [{staff: [administrator]}]
+      parameters:
+        - {$ref: '#/components/parameters/Before'}
+      responses:
+        "200":
+          description: The newest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [alerts, next]
+                properties: {alerts: {type: array, items: {$ref: '#/components/schemas/SecurityAlert'}}, next: {$ref: '#/components/schemas/Next'}}
+              examples:
+                last_page:
+                  value:
+                    alerts:
+                      - id: '01900000-0000-7000-8000-000000000070'
+                        kind: many_patients
+                        person: {id: '01900000-0000-7000-8000-000000000031', name: طبيب المثال}
+                        organization: {id: '01900000-0000-7000-8000-000000000001', name: مستشفى المثال}
+                        organizations: [{id: '01900000-0000-7000-8000-000000000001', name: مستشفى المثال}]
+                        count: 31
+                        window_start: '2026-12-01T10:00:00Z'
+                        last_at: '2026-12-01T10:50:00Z'
+                        changed_at: '2026-12-01T10:51:00.123456Z'
+                        seen_at: null
+                        seen_by: null
+                    next: null
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "403": {$ref: '#/components/responses/TwoFactorRequired'}
+        "404": {$ref: '#/components/responses/NotFound'}
+        "422": {$ref: '#/components/responses/ValidationFailed'}
+        default: {$ref: '#/components/responses/Other'}
+
+  /admin/security-alerts/{alert}/seen:
+    parameters:
+      - {$ref: '#/components/parameters/alert'}
+    post:
+      operationId: markAlertSeen
+      summary: Note that an alert was read
+      security: [{staff: [administrator]}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [changed_at]
+              properties: {changed_at: {description: 'That of the alert that was read, exactly.', type: string}}
+            examples: {example: {value: {changed_at: '2026-12-01T10:51:00.123456Z'}}}
+      responses:
+        "204": {$ref: '#/components/responses/Done'}
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "403": {$ref: '#/components/responses/TwoFactorRequired'}
+        "404": {$ref: '#/components/responses/NotFound'}
+        "422":
+          description: Refused, and nothing is changed.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              examples:
+                validation_failed: {$ref: '#/components/examples/validation_failed'}
+                own_alert: {$ref: '#/components/examples/own_alert'}
+                alert_changed: {$ref: '#/components/examples/alert_changed'}
+        default: {$ref: '#/components/responses/Other'}
+
+  /admin/organizations:
+    get:
+      operationId: listOrganizations
+      summary: All institutions
+      security: [{staff: [administrator]}, {staff: [finance]}]
+      parameters:
+        - {$ref: '#/components/parameters/Before'}
+      responses:
+        "200":
+          description: The newest first.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [organizations, next]
+                properties:
+                  organizations:
+                    type: array
+                    items:
+                      type: object
+                      additionalProperties: false
+                      required: [id, name, type, city, status]
+                      properties:
+                        id: {$ref: '#/components/schemas/Id'}
+                        name: {type: string, minLength: 1}
+                        type: {$ref: '#/components/schemas/OrganizationType'}
+                        city: {type: string, minLength: 1}
+                        status: {$ref: '#/components/schemas/OrganizationStatus'}
+                  next: {$ref: '#/components/schemas/Next'}
+              examples:
+                last_page:
+                  value:
+                    organizations:
+                      - {id: '01900000-0000-7000-8000-000000000001', name: مستشفى المثال, type: hospital, city: مدينة المثال, status: active}
+                    next: null
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "403": {$ref: '#/components/responses/TwoFactorRequired'}
+        "404": {$ref: '#/components/responses/NotFound'}
+        "422": {$ref: '#/components/responses/ValidationFailed'}
+        default: {$ref: '#/components/responses/Other'}
+    post:
+      operationId: addOrganization
+      summary: Add an institution with its contract, rates and manager
+      security: [{staff: [administrator]}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, type, city, manager_phone, manager_name, contract, rates]
+              properties:
+                name: {type: string, minLength: 2}
+                type: {$ref: '#/components/schemas/OrganizationType'}
+                city: {type: string, minLength: 2}
+                manager_phone: {description: 'A Libyan mobile number in any usual way of writing, also with Arabic digits.', type: string}
+                manager_name: {description: 'Letters of one script, up to 120.', type: string}
+                confirm_duplicate: {description: Add it although there is one with this name in this city., type: boolean}
+                contract:
+                  type: object
+                  required: [reference, signed_on, starts_on]
+                  properties:
+                    reference: {type: string, maxLength: 100}
+                    signed_on: {type: string, description: As 2026-05-31.}
+                    starts_on: {type: string, description: As 2026-05-31.}
+                    ends_on: {type: [string, 'null'], description: As 2026-05-31.}
+                rates: {$ref: '#/components/schemas/Rates'}
+            examples:
+              example:
+                value:
+                  name: مستشفى المثال
+                  type: hospital
+                  city: مدينة المثال
+                  manager_phone: '0910000002'
+                  manager_name: مدير المثال
+                  contract: {reference: EXAMPLE-2, signed_on: '2026-11-01', starts_on: '2027-01-01', ends_on: null}
+                  rates: {consultation: 1111}
+      responses:
+        "201":
+          description: The institution. The manager gets an invitation, or a notice if they have an account.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Organization'}
+              examples:
+                added:
+                  value:
+                    id: '01900000-0000-7000-8000-000000000001'
+                    name: مستشفى المثال
+                    type: hospital
+                    city: مدينة المثال
+                    status: active
+                    suspension_reason: null
+                    manager: {phone: '+21891*****02', accepted: true}
+                    contracts:
+                      - id: '01900000-0000-7000-8000-000000000040'
+                        reference: EXAMPLE-1
+                        signed_on: '2026-01-10'
+                        starts_on: '2026-02-01'
+                        ends_on: null
+                        voided: false
+                        rates: {consultation: 1111, laboratory: 2222}
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "403": {$ref: '#/components/responses/TwoFactorRequired'}
+        "404": {$ref: '#/components/responses/NotFound'}
+        "422":
+          description: Refused, and nothing is changed.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              examples:
+                validation_failed: {$ref: '#/components/examples/validation_failed'}
+                rate_required: {$ref: '#/components/examples/rate_required'}
+                organization_exists: {$ref: '#/components/examples/organization_exists'}
+        default: {$ref: '#/components/responses/Other'}
+
+  /admin/organizations/{organization}:
+    parameters:
+      - {$ref: '#/components/parameters/organization'}
+    get:
+      operationId: getOrganizationForAdministrators
+      summary: One institution
+      security: [{staff: [administrator]}, {staff: [finance]}]
+      responses:
+        "200":
+          description: With its manager and all contracts, the latest first.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Organization'}
+              examples:
+                active:
+                  value:
+                    id: '01900000-0000-7000-8000-000000000001'
+                    name: مستشفى المثال
+                    type: hospital
+                    city: مدينة المثال
+                    status: active
+                    suspension_reason: null
+                    manager: {phone: '+21891*****02', accepted: true}
+                    contracts:
+                      - id: '01900000-0000-7000-8000-000000000040'
+                        reference: EXAMPLE-1
+                        signed_on: '2026-01-10'
+                        starts_on: '2026-02-01'
+                        ends_on: null
+                        voided: false
+                        rates: {consultation: 1111, laboratory: 2222}
+                suspended:
+                  value:
+                    id: '01900000-0000-7000-8000-000000000001'
+                    name: مستشفى المثال
+                    type: hospital
+                    city: مدينة المثال
+                    status: suspended
+                    suspension_reason: contract_breach
+                    manager: {phone: '+21891*****02', accepted: true}
+                    contracts:
+                      - id: '01900000-0000-7000-8000-000000000040'
+                        reference: EXAMPLE-1
+                        signed_on: '2026-01-10'
+                        starts_on: '2026-02-01'
+                        ends_on: null
+                        voided: false
+                        rates: {consultation: 1111, laboratory: 2222}
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "403": {$ref: '#/components/responses/TwoFactorRequired'}
+        "404": {$ref: '#/components/responses/NotFound'}
+        default: {$ref: '#/components/responses/Other'}
+
+  /admin/organizations/{organization}/contracts:
+    parameters:
+      - {$ref: '#/components/parameters/organization'}
+    post:
+      operationId: replaceContract
+      summary: A new contract, the only way to change a rate
+      security: [{staff: [administrator]}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [contract, rates]
+              properties:
+                contract:
+                  type: object
+                  required: [reference, signed_on, starts_on]
+                  properties:
+                    reference: {type: string, maxLength: 100}
+                    signed_on: {type: string, description: As 2026-05-31.}
+                    starts_on: {type: string, description: As 2026-05-31.}
+                    ends_on: {type: [string, 'null'], description: As 2026-05-31.}
+                rates: {$ref: '#/components/schemas/Rates'}
+                corrects: {description: The contract that has not begun yet and that this one takes the place of., type: [string, 'null'], format: uuid}
+            examples:
+              example:
+                value: {contract: {reference: EXAMPLE-2, signed_on: '2026-11-01', starts_on: '2027-01-01', ends_on: null}, rates: {consultation: 1111}}
+      responses:
+        "201":
+          description: The institution with its contracts.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Organization'}
+              examples:
+                replaced:
+                  value:
+                    id: '01900000-0000-7000-8000-000000000001'
+                    name: مستشفى المثال
+                    type: hospital
+                    city: مدينة المثال
+                    status: active
+                    suspension_reason: null
+                    manager: {phone: '+21891*****02', accepted: true}
+                    contracts:
+                      - id: '01900000-0000-7000-8000-000000000040'
+                        reference: EXAMPLE-1
+                        signed_on: '2026-01-10'
+                        starts_on: '2026-02-01'
+                        ends_on: null
+                        voided: false
+                        rates: {consultation: 1111, laboratory: 2222}
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "403": {$ref: '#/components/responses/TwoFactorRequired'}
+        "404": {$ref: '#/components/responses/NotFound'}
+        "422":
+          description: Refused, and nothing is changed.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              examples:
+                validation_failed: {$ref: '#/components/examples/validation_failed'}
+                rate_required: {$ref: '#/components/examples/rate_required'}
+                future_contract_exists: {$ref: '#/components/examples/future_contract_exists'}
+                contract_reference_taken: {$ref: '#/components/examples/contract_reference_taken'}
+                contract_starts_too_early: {$ref: '#/components/examples/contract_starts_too_early'}
+                contract_starts_in_past: {$ref: '#/components/examples/contract_starts_in_past'}
+                contract_not_correctable: {$ref: '#/components/examples/contract_not_correctable'}
+        default: {$ref: '#/components/responses/Other'}
+
+  /admin/organizations/{organization}/manager:
+    parameters:
+      - {$ref: '#/components/parameters/organization'}
+    post:
+      operationId: replaceManager
+      summary: Appoint another manager
+      security: [{staff: [administrator]}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [phone, manager_name]
+              properties:
+                phone: {description: 'A Libyan mobile number in any usual way of writing, also with Arabic digits.', type: string}
+                manager_name: {description: 'Letters of one script, up to 120.', type: string}
+            examples: {example: {value: {phone: '0910000002', manager_name: مدير المثال}}}
+      responses:
+        "200":
+          description: The institution with the new manager.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Organization'}
+              examples:
+                replaced:
+                  value:
+                    id: '01900000-0000-7000-8000-000000000001'
+                    name: مستشفى المثال
+                    type: hospital
+                    city: مدينة المثال
+                    status: active
+                    suspension_reason: null
+                    manager: {phone: '+21891*****02', accepted: true}
+                    contracts:
+                      - id: '01900000-0000-7000-8000-000000000040'
+                        reference: EXAMPLE-1
+                        signed_on: '2026-01-10'
+                        starts_on: '2026-02-01'
+                        ends_on: null
+                        voided: false
+                        rates: {consultation: 1111, laboratory: 2222}
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "403": {$ref: '#/components/responses/TwoFactorRequired'}
+        "404": {$ref: '#/components/responses/NotFound'}
+        "422":
+          description: Refused, and nothing is changed.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              examples:
+                validation_failed: {$ref: '#/components/examples/validation_failed'}
+                already_manager: {$ref: '#/components/examples/already_manager'}
+        default: {$ref: '#/components/responses/Other'}
+
+  /admin/organizations/{organization}/invitation:
+    parameters:
+      - {$ref: '#/components/parameters/organization'}
+    post:
+      operationId: inviteManager
+      summary: Send the invitation of the manager again
+      security: [{staff: [administrator]}]
+      responses:
+        "204": {$ref: '#/components/responses/Done'}
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "403": {$ref: '#/components/responses/TwoFactorRequired'}
+        "404": {$ref: '#/components/responses/NotFound'}
+        "422":
+          description: Refused, and nothing is changed.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              examples: {already_accepted: {$ref: '#/components/examples/already_accepted'}}
+        "429": {$ref: '#/components/responses/TooManyRequests'}
+        "503": {$ref: '#/components/responses/DeliveryFailed'}
+        default: {$ref: '#/components/responses/Other'}
+
+  /admin/organizations/{organization}/suspend:
+    parameters:
+      - {$ref: '#/components/parameters/organization'}
+    post:
+      operationId: suspendOrganization
+      summary: Suspend an institution
+      security: [{staff: [administrator]}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties: {reason: {type: string, enum: [contract_breach, unpaid_dues, licence_problem, safety_concern, institution_request]}}
+            examples: {example: {value: {reason: contract_breach}}}
+      responses:
+        "204": {$ref: '#/components/responses/Done'}
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "403": {$ref: '#/components/responses/TwoFactorRequired'}
+        "404": {$ref: '#/components/responses/NotFound'}
+        "422":
+          description: Refused, and nothing is changed.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              examples:
+                validation_failed: {$ref: '#/components/examples/validation_failed'}
+                already_suspended: {$ref: '#/components/examples/already_suspended'}
+        default: {$ref: '#/components/responses/Other'}
+
+  /admin/organizations/{organization}/reactivate:
+    parameters:
+      - {$ref: '#/components/parameters/organization'}
+    post:
+      operationId: reactivateOrganization
+      summary: End the suspension
+      security: [{staff: [administrator]}]
+      responses:
+        "204": {$ref: '#/components/responses/Done'}
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "403": {$ref: '#/components/responses/TwoFactorRequired'}
+        "404": {$ref: '#/components/responses/NotFound'}
+        "422":
+          description: Refused, and nothing is changed.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              examples: {already_active: {$ref: '#/components/examples/already_active'}}
+        default: {$ref: '#/components/responses/Other'}
+
+  /admin/organizations/{organization}/staff:
+    parameters:
+      - {$ref: '#/components/parameters/organization'}
+    get:
+      operationId: listOrganizationStaff
+      summary: Who works in an institution
+      security: [{staff: [administrator]}]
+      parameters:
+        - {$ref: '#/components/parameters/Before'}
+      responses:
+        "200":
+          description: The newest first, the manager too.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [staff, next]
+                properties:
+                  staff: {type: array, items: {$ref: '#/components/schemas/StaffMemberForAdministrators'}}
+                  next: {$ref: '#/components/schemas/Next'}
+              examples:
+                last_page:
+                  value:
+                    staff:
+                      - id: '01900000-0000-7000-8000-000000000030'
+                        full_name: موظف المثال
+                        phone: '+21891*****01'
+                        role: reception
+                        branch_id: null
+                        user_id: '01900000-0000-7000-8000-000000000031'
+                        accepted: true
+                    next: null
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "403": {$ref: '#/components/responses/TwoFactorRequired'}
+        "404": {$ref: '#/components/responses/NotFound'}
+        "422": {$ref: '#/components/responses/ValidationFailed'}
+        default: {$ref: '#/components/responses/Other'}
+    post:
+      operationId: addOrganizationStaff
+      summary: Give someone a role in an institution, also its manager
+      security: [{staff: [administrator]}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [phone, full_name, role]
+              properties:
+                phone: {description: 'A Libyan mobile number in any usual way of writing, also with Arabic digits.', type: string}
+                full_name: {description: 'Letters of one script, up to 120.', type: string}
+                role: {description: One that this type of institution has., type: string, enum: [reception, doctor, laboratory, pharmacist]}
+            examples: {example: {value: {phone: '0910000001', full_name: موظف المثال, role: reception}}}
+      responses:
+        "201":
+          description: Added.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/StaffMemberForAdministrators'}
+              examples:
+                added:
+                  value:
+                    id: '01900000-0000-7000-8000-000000000030'
+                    full_name: موظف المثال
+                    phone: '+21891*****01'
+                    role: reception
+                    branch_id: null
+                    user_id: '01900000-0000-7000-8000-000000000031'
+                    accepted: true
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "403": {$ref: '#/components/responses/TwoFactorRequired'}
+        "404": {$ref: '#/components/responses/NotFound'}
+        "422":
+          description: Refused, and nothing is changed.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              examples:
+                validation_failed: {$ref: '#/components/examples/validation_failed'}
+                already_has_role: {$ref: '#/components/examples/already_has_role'}
+        default: {$ref: '#/components/responses/Other'}
+
+  /admin/organizations/{organization}/staff/{membership}:
+    parameters:
+      - {$ref: '#/components/parameters/organization'}
+      - {$ref: '#/components/parameters/membership'}
+    patch:
+      operationId: renameOrganizationStaff
+      summary: Correct a name
+      security: [{staff: [administrator]}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, required: [full_name], properties: {full_name: {description: 'Letters of one script, up to 120.', type: string}}}
+            examples: {example: {value: {full_name: موظف المثال}}}
+      responses:
+        "200":
+          description: With the new name.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/StaffMemberForAdministrators'}
+              examples:
+                renamed:
+                  value:
+                    id: '01900000-0000-7000-8000-000000000030'
+                    full_name: موظف المثال
+                    phone: '+21891*****01'
+                    role: reception
+                    branch_id: null
+                    user_id: '01900000-0000-7000-8000-000000000031'
+                    accepted: true
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "403": {$ref: '#/components/responses/TwoFactorRequired'}
+        "404": {$ref: '#/components/responses/NotFound'}
+        "422": {$ref: '#/components/responses/ValidationFailed'}
+        default: {$ref: '#/components/responses/Other'}
+    delete:
+      operationId: removeOrganizationStaff
+      summary: End a role
+      security: [{staff: [administrator]}]
+      responses:
+        "204": {$ref: '#/components/responses/Done'}
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "403": {$ref: '#/components/responses/TwoFactorRequired'}
+        "404": {$ref: '#/components/responses/NotFound'}
+        "422":
+          description: Refused, and nothing is changed.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              examples: {manager_membership: {$ref: '#/components/examples/manager_membership'}}
+        default: {$ref: '#/components/responses/Other'}
+
+  /admin/staff/{user}/two-factor/reset:
+    parameters:
+      - {$ref: '#/components/parameters/user'}
+    post:
+      operationId: resetStaff
+      summary: For someone of an institution who lost the authenticator
+      security: [{staff: [administrator]}]
+      responses:
+        "200":
+          description: All sessions have ended, and the password and the authenticator are gone. The person begins again with an invitation.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/InvitationSent'}
+              examples: {sent: {value: {invitation_sent: true}}}
+        "401": {$ref: '#/components/responses/Unauthenticated'}
+        "403": {$ref: '#/components/responses/TwoFactorRequired'}
+        "404": {$ref: '#/components/responses/NotFound'}
+        "422":
+          description: Refused, and nothing is changed.
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Error'}
+              examples: {own_two_factor: {$ref: '#/components/examples/own_two_factor'}}
+        default: {$ref: '#/components/responses/Other'}
+
+components:
+  securitySchemes:
+    patient: {type: http, scheme: bearer, description: The token of a patient.}
+    staff:
+      type: http
+      scheme: bearer
+      description: 'The token of a member of staff whose session has passed the second step. The names behind it are the roles of which one is enough: in the institution of X-Organization-Id, or for administrator and finance at Medova itself.'
+    staffBeforeTwoFactor: {type: http, scheme: bearer, description: 'The token of a member of staff, also before the second step.'}
+
+  parameters:
+    OrganizationId:
+      name: X-Organization-Id
+      in: header
+      required: true
+      description: The institution where the person acts now, from /auth/organizations.
+      schema: {$ref: '#/components/schemas/Id'}
+    Before: {name: before, in: query, description: '"next" of the page before.', schema: {$ref: '#/components/schemas/Id'}}
+    id: {name: id, in: path, required: true, description: The session., schema: {$ref: '#/components/schemas/Id'}}
+    consentRequest: {name: consentRequest, in: path, required: true, description: The request., schema: {$ref: '#/components/schemas/Id'}}
+    consent: {name: consent, in: path, required: true, description: The consent., schema: {$ref: '#/components/schemas/Id'}}
+    allergy: {name: allergy, in: path, required: true, description: The entry., schema: {$ref: '#/components/schemas/Id'}}
+    organization: {name: organization, in: path, required: true, description: The institution., schema: {$ref: '#/components/schemas/Id'}}
+    branch: {name: branch, in: path, required: true, description: The branch., schema: {$ref: '#/components/schemas/Id'}}
+    membership:
+      name: membership
+      in: path
+      required: true
+      description: The role of a person in an institution, and not the person.
+      schema: {$ref: '#/components/schemas/Id'}
+    patient:
+      name: patient
+      in: path
+      required: true
+      description: From an approved request, and not the file number.
+      schema: {$ref: '#/components/schemas/Id'}
+    user: {name: user, in: path, required: true, description: The person., schema: {$ref: '#/components/schemas/Id'}}
+    alert: {name: alert, in: path, required: true, description: The alert., schema: {$ref: '#/components/schemas/Id'}}
+    role: {name: role, in: path, required: true, description: The role to end., schema: {$ref: '#/components/schemas/PlatformRole'}}
+
+  responses:
+    Done: {description: Done. Without content.}
+    Unauthenticated:
+      description: There is no session, or it has ended.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          examples: {unauthenticated: {$ref: '#/components/examples/unauthenticated'}}
+    TwoFactorRequired:
+      description: The session of a member of staff has not passed the second step.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          examples: {two_factor_required: {$ref: '#/components/examples/two_factor_required'}}
+    NotFound:
+      description: Not there, or not for this person. Which of the two is not said.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          examples: {not_found: {$ref: '#/components/examples/not_found'}}
+    ValidationFailed:
+      description: A field has a fault.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          examples: {validation_failed: {$ref: '#/components/examples/validation_failed'}}
+    OrganizationRequired:
+      description: X-Organization-Id is missing or is not an id.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          examples: {organization_required: {$ref: '#/components/examples/organization_required'}}
+    TooManyRequests:
+      description: Too often.
+      headers: {Retry-After: {description: The seconds to wait., required: true, schema: {type: integer}}}
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          examples: {too_many_requests: {$ref: '#/components/examples/too_many_requests'}}
+    DeliveryFailed:
+      description: The message could not be sent, or a part of the server does not work. Nothing is counted, and it can be tried again.
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          examples: {delivery_failed: {$ref: '#/components/examples/delivery_failed'}, unavailable: {$ref: '#/components/examples/unavailable'}}
+    Other:
+      description: 'What any address can answer: 400, 405, 413, 500 or 503. After 500 or 503 nothing was saved.'
+      content:
+        application/json:
+          schema: {$ref: '#/components/schemas/Error'}
+          examples:
+            bad_request: {$ref: '#/components/examples/bad_request'}
+            method_not_allowed: {$ref: '#/components/examples/method_not_allowed'}
+            payload_too_large: {$ref: '#/components/examples/payload_too_large'}
+            server_error: {$ref: '#/components/examples/server_error'}
+            unavailable: {$ref: '#/components/examples/unavailable'}
+
+  examples:
+    unauthenticated: {value: {error: {code: unauthenticated, message: سجّل الدخول أولًا.}}}
+    two_factor_required: {value: {error: {code: two_factor_required, message: أكمل التحقق بخطوتين أولًا.}}}
+    not_found: {value: {error: {code: not_found, message: العنصر المطلوب غير موجود.}}}
+    bad_request: {value: {error: {code: bad_request, message: الطلب غير صحيح.}}}
+    method_not_allowed: {value: {error: {code: method_not_allowed, message: طريقة الطلب غير مسموحة.}}}
+    payload_too_large: {value: {error: {code: payload_too_large, message: حجم الطلب أكبر من المسموح.}}}
+    too_many_requests: {value: {error: {code: too_many_requests, message: محاولات كثيرة. انتظر قليلًا ثم حاول مرة أخرى.}}}
+    server_error: {value: {error: {code: server_error, message: حدث خطأ غير متوقع. حاول مرة أخرى لاحقًا.}}}
+    unavailable: {value: {error: {code: unavailable, message: الخدمة غير متاحة الآن. حاول مرة أخرى لاحقًا.}}}
+    delivery_failed: {value: {error: {code: delivery_failed, message: تعذر إرسال الرسالة الآن. حاول مرة أخرى بعد قليل.}}}
+    invalid_login: {value: {error: {code: invalid_login, message: بيانات الدخول أو كلمة المرور غير صحيحة.}}}
+    invalid_code: {value: {error: {code: invalid_code, message: الرمز غير صحيح أو انتهت صلاحيته. تأكد منه أو اطلب رمزًا جديدًا.}}}
+    username_taken: {value: {error: {code: username_taken, message: اسم المستخدم مستخدم من قبل. اختر اسمًا آخر.}}}
+    contact_taken: {value: {error: {code: contact_taken, message: يوجد حساب بهذا الهاتف أو البريد. سجّل الدخول بدلًا من إنشاء حساب جديد.}}}
+    contact_in_use: {value: {error: {code: contact_in_use, message: هذا الرقم أو البريد مؤكد في حسابك من قبل.}}}
+    invalid_invitation:
+      value: {error: {code: invalid_invitation, message: رمز الدعوة غير صحيح أو انتهت صلاحيته. تأكد منه أو اطلب دعوة جديدة ممن دعاك.}}
+    wrong_password: {value: {error: {code: wrong_password, message: كلمة المرور الحالية غير صحيحة.}}}
+    same_password: {value: {error: {code: same_password, message: اختر كلمة مرور تختلف عن الحالية.}}}
+    last_manager: {value: {error: {code: last_manager, message: أنت مدير هذه المؤسسة. اطلب من إدارة مدوفا تعيين مدير آخر أولًا.}}}
+    organization_required: {value: {error: {code: organization_required, message: اختر المؤسسة التي تعمل فيها الآن.}}}
+    request_expired: {value: {error: {code: request_expired, message: انتهى وقت هذا الطلب. اطلب من الطبيب إرسال طلب جديد.}}}
+    already_answered: {value: {error: {code: already_answered, message: رفضت هذا الطلب من قبل. إن غيّرت رأيك فاطلب من الطبيب إرسال طلب جديد.}}}
+    invalid_file_number: {value: {error: {code: invalid_file_number, message: رقم الملف غير صحيح. راجع أرقامه مع المريض.}}}
+    record_closed: {value: {error: {code: record_closed, message: هذا الملف مغلق. اطلب من المريض الموافقة على فتحه.}}}
+    consent_ended:
+      summary: The same code, for a doctor who had a consent before.
+      value: {error: {code: record_closed, message: انتهت الموافقة على فتح هذا الملف. اطلب من المريض موافقة جديدة.}}
+    already_withdrawn: {value: {error: {code: already_withdrawn, message: سُحب هذا التسجيل من قبل. حدّث القائمة ثم حاول مرة أخرى.}}}
+    not_your_entry:
+      value:
+        error: {code: not_your_entry, message: كتب هذا التسجيل طبيب، ولا يسحبه غيره. إن كان فيه خطأ فيصححه من كتبه، أو يضيف طبيب آخر تسجيلًا جديدًا.}
+    already_recorded: {value: {error: {code: already_recorded, message: هذا مسجل من قبل.}}}
+    allergies_recorded: {value: {error: {code: allergies_recorded, message: توجد حساسية مسجلة، فلا يمكن تسجيل أنه لا توجد حساسية معروفة.}}}
+    too_many_allergies: {value: {error: {code: too_many_allergies, message: وصلت إلى أكبر عدد من التسجيلات. اسحب ما لا تحتاجه أولًا.}}}
+    branch_exists: {value: {error: {code: branch_exists, message: لمؤسستكم فرع بهذا الاسم من قبل.}}}
+    already_has_role: {value: {error: {code: already_has_role, message: لهذا الشخص هذا الدور في المؤسسة من قبل.}}}
+    own_membership: {value: {error: {code: own_membership, message: لا يمكنك إضافة دور لنفسك. اطلب ذلك من إدارة مدوفا.}}}
+    last_administrator: {value: {error: {code: last_administrator, message: هذا آخر مدير للمنصة. أضف مديرًا آخر وانتظر قبوله الدعوة أولًا.}}}
+    own_two_factor: {value: {error: {code: own_two_factor, message: لا يمكنك إلغاء تحققك بنفسك. اطلب ذلك من مدير آخر للمنصة.}}}
+    already_accepted: {value: {error: {code: already_accepted, message: قبل هذا الشخص الدعوة من قبل، وحسابه يعمل.}}}
+    own_alert: {value: {error: {code: own_alert, message: هذا التنبيه عن حسابك أنت. يراجعه مدير آخر للمنصة.}}}
+    alert_changed: {value: {error: {code: alert_changed, message: زاد هذا التنبيه بعد أن فتحته. راجعه من جديد أولًا.}}}
+    rate_required: {value: {error: {code: rate_required, message: اكتب النسبة المتفق عليها في العقد لخدمة واحدة على الأقل.}}}
+    organization_exists:
+      value: {error: {code: organization_exists, message: توجد مؤسسة بهذا الاسم في هذه المدينة. إن كانت مؤسسة أخرى فعلًا، فأكّد إضافتها.}}
+    future_contract_exists:
+      value: {error: {code: future_contract_exists, message: لهذه المؤسسة عقد لم يبدأ بعد. إن كان فيه خطأ، فصحّحه بدل إضافة عقد آخر.}}
+    contract_reference_taken: {value: {error: {code: contract_reference_taken, message: لهذه المؤسسة عقد بهذا الرقم من قبل.}}}
+    contract_starts_too_early: {value: {error: {code: contract_starts_too_early, message: يجب أن يبدأ العقد الجديد بعد بداية العقد الحالي.}}}
+    contract_starts_in_past: {value: {error: {code: contract_starts_in_past, message: لا تتغير نسبة يوم مضى. ابدأ هذا العقد من اليوم أو بعده.}}}
+    contract_not_correctable:
+      value: {error: {code: contract_not_correctable, message: لا يُصحَّح إلا العقد الذي لم يبدأ بعد. حدّث الصفحة وتأكد من العقود.}}
+    already_manager: {value: {error: {code: already_manager, message: هذا الشخص هو مدير المؤسسة الآن.}}}
+    already_suspended: {value: {error: {code: already_suspended, message: هذه المؤسسة موقوفة من قبل.}}}
+    already_active: {value: {error: {code: already_active, message: هذه المؤسسة تعمل، وليست موقوفة.}}}
+    manager_membership: {value: {error: {code: manager_membership, message: هذا دور مدير المؤسسة. عيّن مديرًا آخر بدلًا من إنهائه.}}}
+    validation_failed:
+      value:
+        error: {code: validation_failed, message: تحقق من البيانات المدخلة., fields: {phone: [حقل رقم الهاتف مطلوب.]}}
+
+  schemas:
+    Id: {type: string, format: uuid}
+    Time: {description: 'UTC, to the second.', type: string, format: date-time, pattern: '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$'}
+    Day: {description: A calendar day in Tripoli., type: string, format: date}
+    Error:
+      description: Every refusal has this form. The message is Arabic and may be shown as it is; decide by the code, never by the message.
+      anyOf: [{$ref: '#/components/schemas/PlainError'}, {$ref: '#/components/schemas/ValidationError'}]
+    PlainError:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error:
+          type: object
+          additionalProperties: false
+          required: [code, message]
+          properties: {code: {type: string, pattern: '^[a-z]+(_[a-z]+)*$', not: {const: validation_failed}}, message: {type: string, minLength: 1}}
+    ValidationError:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error:
+          type: object
+          additionalProperties: false
+          required: [code, message, fields]
+          properties:
+            code: {const: validation_failed}
+            message: {type: string, minLength: 1}
+            fields:
+              description: For each field with a fault its messages. A field inside another is written with a dot, such as contract.starts_on.
+              type: object
+              minProperties: 1
+              additionalProperties: {type: array, items: {type: string, minLength: 1}, minItems: 1}
+    Token:
+      description: 'Sent back as "Authorization: Bearer <token>". Shown once. That of a patient is good for 90 days, that of staff for 12 hours.'
+      type: string
+      pattern: '^[0-9a-f-]{36}\|\S+$'
+    Challenge:
+      description: To be sent back together with the six digits, within 10 minutes. It says nothing about whether the phone, email or account is known.
+      type: object
+      additionalProperties: false
+      required: [challenge_id]
+      properties: {challenge_id: {$ref: '#/components/schemas/Id'}}
+    FileNumber: {type: string, pattern: '^MDV-\d{10}$'}
+    MaskedPhone: {type: string, pattern: '^\+2189\d\*{5}\d{2}$'}
+    MaskedEmail: {type: string, pattern: '^.\*{3}@.+$'}
+    Session:
+      type: object
+      additionalProperties: false
+      required: [id, device, created_at, last_used_at, current]
+      properties:
+        id: {$ref: '#/components/schemas/Id'}
+        device: {description: 'What the client called itself (User-Agent), or null.', type: [string, 'null'], minLength: 1}
+        created_at: {$ref: '#/components/schemas/Time'}
+        last_used_at: {anyOf: [{$ref: '#/components/schemas/Time'}, {type: 'null'}]}
+        current: {description: The one that asks., type: boolean}
+    Profile:
+      type: object
+      additionalProperties: false
+      required: [username, phone, email, patient]
+      properties:
+        username: {type: string, pattern: '^[a-z][a-z0-9_]{3,29}$'}
+        phone:
+          type: object
+          additionalProperties: false
+          required: [masked, verified]
+          properties: {masked: {$ref: '#/components/schemas/MaskedPhone'}, verified: {type: boolean}}
+        email:
+          anyOf:
+            - type: object
+              additionalProperties: false
+              required: [masked, verified]
+              properties: {masked: {$ref: '#/components/schemas/MaskedEmail'}, verified: {type: boolean}}
+            - {type: 'null'}
+        patient:
+          type: object
+          additionalProperties: false
+          required: [file_number, first_name, father_name, family_name]
+          properties:
+            file_number: {$ref: '#/components/schemas/FileNumber'}
+            first_name: {type: string, minLength: 1}
+            father_name: {type: string, minLength: 1}
+            family_name: {type: string, minLength: 1}
+    ReceivedRequest:
+      description: A doctor who asks. The names are those of the moment when the doctor asked.
+      type: object
+      additionalProperties: false
+      required: [id, doctor_name, organization, branch, expires_at]
+      properties:
+        id: {$ref: '#/components/schemas/Id'}
+        doctor_name: {type: string, minLength: 1}
+        organization: {type: string, minLength: 1}
+        branch: {type: [string, 'null'], minLength: 1}
+        expires_at: {$ref: '#/components/schemas/Time'}
+    GivenConsent:
+      description: The active ones first. "ended" means that the doctor has left the institution.
+      type: object
+      additionalProperties: false
+      required: [id, doctor_name, organization, branch, status, granted_at, expires_at, revoked_at]
+      properties:
+        id: {$ref: '#/components/schemas/Id'}
+        doctor_name: {type: string, minLength: 1}
+        organization: {type: string, minLength: 1}
+        branch: {type: [string, 'null'], minLength: 1}
+        status: {type: string, enum: [active, expired, revoked, ended]}
+        granted_at: {$ref: '#/components/schemas/Time'}
+        expires_at: {$ref: '#/components/schemas/Time'}
+        revoked_at: {anyOf: [{$ref: '#/components/schemas/Time'}, {type: 'null'}]}
+    AskedRequest:
+      description: 'patient and consent_expires_at are there only while the consent is active: "approved" without them means that it was revoked or is over. A pending one looks the same for a file number that nobody has.'
+      type: object
+      additionalProperties: false
+      required: [status, expires_at, patient, consent_expires_at]
+      properties:
+        status: {type: string, enum: [pending, approved, declined, expired]}
+        expires_at:
+          description: Of the request, 15 minutes after it was made. A pending one is over at this time.
+          $ref: '#/components/schemas/Time'
+        patient:
+          anyOf:
+            - type: object
+              additionalProperties: false
+              required: [id, name]
+              properties:
+                id: {description: For the addresses under /organization/patients., $ref: '#/components/schemas/Id'}
+                name: {type: string, minLength: 1}
+            - {type: 'null'}
+        consent_expires_at: {description: Until when the record is open., anyOf: [{$ref: '#/components/schemas/Time'}, {type: 'null'}]}
+      if: {properties: {status: {const: approved}}}
+      else: {properties: {patient: {type: 'null'}, consent_expires_at: {type: 'null'}}}
+    OpenRequest:
+      description: As the single request, with its id. An approved one is here only while its consent is active.
+      type: object
+      additionalProperties: false
+      required: [id, status, expires_at, patient, consent_expires_at]
+      properties:
+        id: {$ref: '#/components/schemas/Id'}
+        status: {type: string, enum: [pending, approved]}
+        expires_at:
+          description: Of the request, 15 minutes after it was made. A pending one is over at this time.
+          $ref: '#/components/schemas/Time'
+        patient:
+          anyOf:
+            - type: object
+              additionalProperties: false
+              required: [id, name]
+              properties:
+                id: {description: For the addresses under /organization/patients., $ref: '#/components/schemas/Id'}
+                name: {type: string, minLength: 1}
+            - {type: 'null'}
+        consent_expires_at: {description: Until when the record is open., anyOf: [{$ref: '#/components/schemas/Time'}, {type: 'null'}]}
+      if: {properties: {status: {const: approved}}}
+      then: {properties: {patient: {type: object}, consent_expires_at: {type: string}}}
+      else: {properties: {patient: {type: 'null'}, consent_expires_at: {type: 'null'}}}
+    Allergy:
+      type: object
+      additionalProperties: false
+      required: [id, substance, reaction, source, author, organization, recorded_at, can_withdraw]
+      properties:
+        id: {$ref: '#/components/schemas/Id'}
+        substance: {type: string, minLength: 1}
+        reaction: {type: [string, 'null'], minLength: 1}
+        source: {type: string, enum: [patient, doctor]}
+        author: {description: 'The doctor who wrote it, or null for the patient.', type: [string, 'null'], minLength: 1}
+        organization: {description: 'Where that doctor wrote it, or null for the patient.', type: [string, 'null'], minLength: 1}
+        recorded_at: {$ref: '#/components/schemas/Time'}
+        can_withdraw: {description: 'Whether the one who asks wrote it, and may so withdraw it.', type: boolean}
+    NoneKnown:
+      description: Someone states that no allergy is known.
+      type: object
+      additionalProperties: false
+      required: [id, source, author, organization, recorded_at, can_withdraw]
+      properties:
+        id: {$ref: '#/components/schemas/Id'}
+        source: {type: string, enum: [patient, doctor]}
+        author: {description: 'The doctor who wrote it, or null for the patient.', type: [string, 'null'], minLength: 1}
+        organization: {description: 'Where that doctor wrote it, or null for the patient.', type: [string, 'null'], minLength: 1}
+        recorded_at: {$ref: '#/components/schemas/Time'}
+        can_withdraw: {description: 'Whether the one who asks wrote it, and may so withdraw it.', type: boolean}
+    WithdrawnAllergy:
+      type: object
+      additionalProperties: false
+      required: [id, kind, substance, reaction, source, author, organization, recorded_at, withdrawn_at, withdrawn_by, can_withdraw]
+      properties:
+        id: {$ref: '#/components/schemas/Id'}
+        kind: {const: allergy}
+        substance: {type: string, minLength: 1}
+        reaction: {type: [string, 'null'], minLength: 1}
+        source: {type: string, enum: [patient, doctor]}
+        author: {description: 'The doctor who wrote it, or null for the patient.', type: [string, 'null'], minLength: 1}
+        organization: {description: 'Where that doctor wrote it, or null for the patient.', type: [string, 'null'], minLength: 1}
+        recorded_at: {$ref: '#/components/schemas/Time'}
+        withdrawn_at: {$ref: '#/components/schemas/Time'}
+        withdrawn_by: {type: string, enum: [patient, doctor]}
+        can_withdraw: {const: false}
+    WithdrawnNoneKnown:
+      description: Shown to the patient only.
+      type: object
+      additionalProperties: false
+      required: [id, kind, source, author, organization, recorded_at, withdrawn_at, withdrawn_by, can_withdraw]
+      properties:
+        id: {$ref: '#/components/schemas/Id'}
+        kind: {const: none_known}
+        source: {type: string, enum: [patient, doctor]}
+        author: {description: 'The doctor who wrote it, or null for the patient.', type: [string, 'null'], minLength: 1}
+        organization: {description: 'Where that doctor wrote it, or null for the patient.', type: [string, 'null'], minLength: 1}
+        recorded_at: {$ref: '#/components/schemas/Time'}
+        withdrawn_at: {$ref: '#/components/schemas/Time'}
+        withdrawn_by: {type: string, enum: [patient, doctor]}
+        can_withdraw: {const: false}
+    Allergies:
+      type: object
+      additionalProperties: false
+      required: [status, allergies, none_known, withdrawn_total, withdrawn]
+      properties:
+        status:
+          description: '"not_recorded" means that nobody has said anything. It never means that there is no allergy, and must not look like "none_known".'
+          type: string
+          enum: [listed, none_known, not_recorded]
+        allergies: {type: array, items: {$ref: '#/components/schemas/Allergy'}}
+        none_known: {type: array, items: {$ref: '#/components/schemas/NoneKnown'}}
+        withdrawn_total: {description: How many were withdrawn. The list has the latest 200 of them., type: integer, minimum: 0}
+        withdrawn:
+          type: array
+          items: {anyOf: [{$ref: '#/components/schemas/WithdrawnAllergy'}, {$ref: '#/components/schemas/WithdrawnNoneKnown'}]}
+          maxItems: 200
+    Created: {type: object, additionalProperties: false, required: [id], properties: {id: {$ref: '#/components/schemas/Id'}}}
+    AccessEntry:
+      description: Someone who has opened or changed the record of the patient, under the names of that moment.
+      type: object
+      additionalProperties: false
+      required: [at, doctor_name, organization, action]
+      properties:
+        at: {$ref: '#/components/schemas/Time'}
+        doctor_name: {type: string, minLength: 1}
+        organization: {type: string, minLength: 1}
+        action: {description: Arabic text for the patient., type: string, minLength: 1}
+    Next: {description: 'The "before" of the next page, or null on the last one.', anyOf: [{$ref: '#/components/schemas/Id'}, {type: 'null'}]}
+    OrganizationType: {type: string, enum: [hospital, clinic, dental_clinic, laboratory, pharmacy]}
+    OrganizationStatus: {type: string, enum: [active, suspended]}
+    StaffRole: {type: string, enum: [manager, reception, doctor, laboratory, pharmacist]}
+    PlatformRole: {type: string, enum: [administrator, support, finance]}
+    Branch:
+      type: object
+      additionalProperties: false
+      required: [id, name]
+      properties: {id: {$ref: '#/components/schemas/Id'}, name: {type: string, minLength: 1}}
+    Workplace:
+      description: An institution where the person works, under the name that it wrote for them. In a suspended one nothing works.
+      type: object
+      additionalProperties: false
+      required: [id, name, type, city, status, full_name, roles]
+      properties:
+        id: {$ref: '#/components/schemas/Id'}
+        name: {type: string, minLength: 1}
+        type: {$ref: '#/components/schemas/OrganizationType'}
+        city: {type: string, minLength: 1}
+        status: {$ref: '#/components/schemas/OrganizationStatus'}
+        full_name: {type: string, minLength: 1}
+        roles:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [role, branch_id]
+            properties:
+              role: {$ref: '#/components/schemas/StaffRole'}
+              branch_id: {anyOf: [{$ref: '#/components/schemas/Id'}, {type: 'null'}]}
+          minItems: 1
+    StaffMember:
+      description: One role of one person in the institution.
+      type: object
+      additionalProperties: false
+      required: [id, full_name, phone, role, branch_id]
+      properties:
+        id: {$ref: '#/components/schemas/Id'}
+        full_name: {type: string, minLength: 1}
+        phone: {$ref: '#/components/schemas/MaskedPhone'}
+        role: {$ref: '#/components/schemas/StaffRole'}
+        branch_id: {anyOf: [{$ref: '#/components/schemas/Id'}, {type: 'null'}]}
+    StaffMemberForAdministrators:
+      description: 'With what a manager must not learn: the person''s id, and whether they have an account that works.'
+      type: object
+      additionalProperties: false
+      required: [id, full_name, phone, role, branch_id, user_id, accepted]
+      properties:
+        id: {$ref: '#/components/schemas/Id'}
+        full_name: {type: string, minLength: 1}
+        phone: {$ref: '#/components/schemas/MaskedPhone'}
+        role: {$ref: '#/components/schemas/StaffRole'}
+        branch_id: {anyOf: [{$ref: '#/components/schemas/Id'}, {type: 'null'}]}
+        user_id: {$ref: '#/components/schemas/Id'}
+        accepted: {type: boolean}
+    Rates:
+      description: The agreed rate of each service in ten-thousandths. A service that is missing has none and cannot be offered.
+      type: object
+      minProperties: 1
+      additionalProperties: false
+      properties:
+        consultation: {type: integer, minimum: 1, maximum: 10000}
+        laboratory: {type: integer, minimum: 1, maximum: 10000}
+        pharmacy: {type: integer, minimum: 1, maximum: 10000}
+        follow_up: {type: integer, minimum: 1, maximum: 10000}
+    Contract:
+      type: object
+      additionalProperties: false
+      required: [id, reference, signed_on, starts_on, ends_on, rates]
+      properties:
+        id: {$ref: '#/components/schemas/Id'}
+        reference: {type: string, minLength: 1}
+        signed_on: {$ref: '#/components/schemas/Day'}
+        starts_on: {$ref: '#/components/schemas/Day'}
+        ends_on: {description: 'The last day, or null without an end.', anyOf: [{$ref: '#/components/schemas/Day'}, {type: 'null'}]}
+        rates: {$ref: '#/components/schemas/Rates'}
+    ContractForAdministrators:
+      type: object
+      additionalProperties: false
+      required: [id, reference, signed_on, starts_on, ends_on, voided, rates]
+      properties:
+        id: {$ref: '#/components/schemas/Id'}
+        reference: {type: string, minLength: 1}
+        signed_on: {$ref: '#/components/schemas/Day'}
+        starts_on: {$ref: '#/components/schemas/Day'}
+        ends_on: {description: 'The last day, or null without an end.', anyOf: [{$ref: '#/components/schemas/Day'}, {type: 'null'}]}
+        voided: {description: 'It was corrected before it began, and never counted.', type: boolean}
+        rates: {$ref: '#/components/schemas/Rates'}
+    Organization:
+      type: object
+      additionalProperties: false
+      required: [id, name, type, city, status, suspension_reason, manager, contracts]
+      properties:
+        id: {$ref: '#/components/schemas/Id'}
+        name: {type: string, minLength: 1}
+        type: {$ref: '#/components/schemas/OrganizationType'}
+        city: {type: string, minLength: 1}
+        status: {$ref: '#/components/schemas/OrganizationStatus'}
+        suspension_reason: {enum: [contract_breach, unpaid_dues, licence_problem, safety_concern, institution_request, null]}
+        manager:
+          type: object
+          additionalProperties: false
+          required: [phone, accepted]
+          properties: {phone: {$ref: '#/components/schemas/MaskedPhone'}, accepted: {type: boolean}}
+        contracts: {type: array, items: {$ref: '#/components/schemas/ContractForAdministrators'}, minItems: 1}
+    PlatformPerson:
+      type: object
+      additionalProperties: false
+      required: [id, phone, email, accepted, roles]
+      properties:
+        id: {$ref: '#/components/schemas/Id'}
+        phone: {$ref: '#/components/schemas/Phone'}
+        email: {type: [string, 'null'], minLength: 1}
+        accepted: {type: boolean}
+        roles: {type: array, items: {$ref: '#/components/schemas/PlatformRole'}, minItems: 1}
+    Phone: {type: string, pattern: '^\+2189\d{8}$'}
+    InvitationSent:
+      type: object
+      additionalProperties: false
+      required: [invitation_sent]
+      properties:
+        invitation_sent:
+          description: False if the message could not go out. The change is saved all the same, and the invitation can be sent again.
+          type: boolean
+    SecurityAlert:
+      description: Someone who opened the records of unusually many patients, or was refused unusually often. It names no patient.
+      type: object
+      additionalProperties: false
+      required: [id, kind, person, organization, organizations, count, window_start, last_at, changed_at, seen_at, seen_by]
+      properties:
+        id: {$ref: '#/components/schemas/Id'}
+        kind: {type: string, enum: [many_patients, many_refusals]}
+        person:
+          type: object
+          additionalProperties: false
+          required: [id, name]
+          properties: {id: {$ref: '#/components/schemas/Id'}, name: {type: [string, 'null'], minLength: 1}}
+        organization:
+          description: Null if it happened outside any, and without an id if in several.
+          anyOf:
+            - type: object
+              additionalProperties: false
+              required: [id, name]
+              properties:
+                id: {anyOf: [{$ref: '#/components/schemas/Id'}, {type: 'null'}]}
+                name: {type: string, minLength: 1}
+            - {type: 'null'}
+        organizations:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [id, name]
+            properties: {id: {$ref: '#/components/schemas/Id'}, name: {type: string, minLength: 1}}
+        count: {type: integer, minimum: 1}
+        window_start: {$ref: '#/components/schemas/Time'}
+        last_at: {$ref: '#/components/schemas/Time'}
+        changed_at:
+          description: Exact, because it is sent back when the alert is marked as seen.
+          type: string
+          pattern: '^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$'
+        seen_at: {anyOf: [{$ref: '#/components/schemas/Time'}, {type: 'null'}]}
+        seen_by: {anyOf: [{$ref: '#/components/schemas/Id'}, {type: 'null'}]}
+    Readiness:
+      type: object
+      additionalProperties: false
+      required: [status, checks]
+      properties:
+        status: {type: string, enum: [ok, failed]}
+        checks:
+          type: object
+          additionalProperties: false
+          required:
+            - database
+            - wal_archiving
+            - last_backup_age_seconds
+            - last_audit_export_age_seconds
+            - last_audit_flag_age_seconds
+            - redis
+            - queue_age_seconds
+          properties:
+            database: {type: string, enum: [ok, failed, unknown]}
+            wal_archiving: {type: string, enum: [ok, failed, unknown]}
+            last_backup_age_seconds: {type: string, enum: [ok, failed, unknown]}
+            last_audit_export_age_seconds: {type: string, enum: [ok, failed, unknown]}
+            last_audit_flag_age_seconds: {type: string, enum: [ok, failed, unknown]}
+            redis: {type: string, enum: [ok, failed, unknown]}
+            queue_age_seconds: {type: string, enum: [ok, failed, unknown]}
