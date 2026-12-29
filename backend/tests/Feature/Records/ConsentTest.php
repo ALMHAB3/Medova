@@ -64,6 +64,7 @@ class ConsentTest extends TestCase
 
     public function test_unknown_file_number_looks_like_a_real_one(): void
     {
+        $this->freezeSecond(); // The time at which a session was last used is saved once a second.
         $this->useRedisQueue();
         $doctor = Actors::doctor();
         [$real, $unknown] = [$this->fileNumber(Actors::patient()), FileNumber::generate()];
@@ -146,6 +147,7 @@ class ConsentTest extends TestCase
     /** Neither by being there or not, nor by what is in it, its place, its length or the work for it. */
     public function test_the_list_does_not_tell_whether_a_file_number_exists(): void
     {
+        $this->freezeSecond(); // The time at which a session was last used is saved once a second.
         $shapes = $queries = [];
 
         foreach ([$this->fileNumber(Actors::patient()), FileNumber::generate()] as $number) {
