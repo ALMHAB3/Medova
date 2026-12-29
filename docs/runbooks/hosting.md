@@ -56,6 +56,19 @@ Strict-Transport-Security: max-age=31536000
 
 It must not add any `Access-Control-Allow-*` header.
 
+## The client's address
+
+Laravel takes the address of the connection as that of the client, and trusts no forwarded header. The limits count by it, and the audit keeps it. So the real address must arrive:
+
+- best with FastCGI (PHP-FPM), where the web server gives it as `REMOTE_ADDR`
+- or, if the web server passes requests on over HTTP, by naming that one proxy in `trustProxies` in `backend/bootstrap/app.php`. It must overwrite `X-Forwarded-For` and not add to what the client sent. Never trust `*`: then everyone can write any address there.
+
+Otherwise everybody has the address of the proxy: they share one limit, so a single person can lock all others out of signing in, and the audit names the wrong address. Check it on the day: sign in from outside, and look at `ip` in the newest entry of `audit_logs`.
+
+The same goes for a service in front of the web server, such as a CDN: then the web server itself must first take the address from it, and only from it.
+
+**`/api/v1/ready` must not be reachable from outside.** The rule for the web server is in [backup-restore.md](backup-restore.md), under «من يستطيع أن يسأل».
+
 ## Files
 
 - Types: `.js` and `.mjs` as `text/javascript`, `.wasm` as `application/wasm`. With `nosniff`, a script of another type is refused.
@@ -76,5 +89,6 @@ Tried on 2026-12-29 with Flutter 3.50.4, a small sample application (Arabic text
 - HTTPS, and with it `Strict-Transport-Security`
 - a real web server: the headers came from a small test program
 - the headers of the API
+- the client's address through a web server
 - the types, the caching and the unknown addresses under "Files", apart from the right types themselves
 - saving a password in a real browser's password manager
