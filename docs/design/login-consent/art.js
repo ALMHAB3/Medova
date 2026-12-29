@@ -1,0 +1,64 @@
+// Medova's own drawings: two-tone service icons, people and hospital. No real person.
+let n=0;
+const C={a:['#5F43D2','#482EB4','#CFC5F5'],b:['#2E86AB','#1B5A75','#A0D2E6'],c:['#E08A2E','#99530F','#F8CB95'],d:['#D9483B','#962A20','#F4ABA2'],g:['#2F9E6B','#1B5E3F','#A5DDBF'],e:['#C0578C','#7A2B58','#EFB6D3']};
+const s=(d,c,w=4)=>`<path d="${d}" fill="none" stroke="${c}" stroke-width="${w}" stroke-linecap="round" stroke-linejoin="round"/>`;
+const p=(d,c,o='')=>`<path d="${d}" fill="${c}" ${o}/>`;
+const r=(x,y,w,h,q,c,o='')=>`<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="${q}" fill="${c}" ${o}/>`;
+const o=(x,y,q,c)=>`<circle cx="${x}" cy="${y}" r="${q}" fill="${c}"/>`;
+const W='#fff';
+const heart='M24 41C10 32 5 25 5 17.5C5 11 10 7 15 7C19 7 22 9 24 12.5C26 9 29 7 33 7C38 7 43 11 43 17.5C43 25 38 32 24 41Z';
+const D={
+alert:(m,d,l)=>p('M24 5L45 41H3Z',m,`stroke="${m}" stroke-width="5" stroke-linejoin="round"`)+p('M24 5L45 41H24Z',d,'opacity=".35"')+s('M24 17V28',W,4.6)+o(24,35,2.8,W),
+key:(m,d,l)=>s('M22 26L42 6M34 14L41 21M28 20L33 25',d,5)+o(15,33,12,m)+o(15,33,5,W)+s('M7 30Q8 25 13 24',l,2.6),
+hourglass:(m,d,l)=>p('M12 8H36C36 18 28 20 28 24S36 30 36 40H12C12 30 20 28 20 24S12 18 12 8Z',W,`stroke="${m}" stroke-width="3"`)+p('M16 14H32C30 19 26 20 24 24C22 20 18 19 16 14Z',l)+p('M14 38C15 33 20 32 24 29C28 32 33 33 34 38Z',m)+r(8,3,32,7,3,d)+r(8,38,32,7,3,d),
+mail:(m,d,l)=>r(3,10,42,30,5,m)+p('M5 13L24 28L43 13Q42 10 39 10H9Q6 10 5 13Z',l)+s('M5 13L24 28L43 13',W,2.6)+o(40,10,6,'#D9483B'),
+lock:(m,d,l)=>s('M14 22V15A10 10 0 0 1 34 15V22',d,5)+r(8,20,32,24,6,m)+p('M24 20H34A6 6 0 0 1 40 26V38A6 6 0 0 1 34 44H24Z',d,'opacity=".3"')+o(24,30,4,W)+s('M24 31V37',W,3.4),
+call:(m,d,l)=>p('M8 6H17L21 17L15 21C17 27 21 31 27 33L31 27L42 31V40C42 43 40 44 37 44C20 43 5 28 4 11C4 8 5 6 8 6Z',m)+s('M28 6C36 7 41 12 42 20M28 13C32 14 34 16 35 20',l,3.6),
+device:(m,d,l)=>r(12,2,24,44,6,d)+r(15,7,18,31,2.5,W)+r(17,10,14,11,2.5,m)+r(17,24,14,3,1.5,l)+r(17,30,9,3,1.5,l)+o(24,42,1.6,l),
+computer:(m,d,l)=>r(4,6,40,28,4,d)+r(7,9,34,22,2,W)+r(10,12,14,9,2,m)+r(27,12,11,3,1.5,l)+r(27,18,8,3,1.5,l)+r(10,24,28,3,1.5,l)+r(20,34,8,6,0,d)+r(13,39,22,4,2,m),
+add:(m,d,l)=>o(24,24,20,m)+p('M24 4A20 20 0 0 1 24 44C34 38 34 12 24 4Z',d,'opacity=".3"')+s('M24 14V34M14 24H34',W,5),
+cloud:(m,d,l)=>p('M13 38A10 10 0 0 1 12 18A13 13 0 0 1 36 16A11 11 0 0 1 36 38Z',l)+p('M13 38A10 10 0 0 1 5 24Q20 34 45 25A11 11 0 0 1 36 38Z',m,'opacity=".55"')+s('M12 6L38 44',d,4),
+folderlock:(m,d,l)=>p('M4 12A4 4 0 0 1 8 8H18L22 13H40A4 4 0 0 1 44 17V24H4Z',d)+r(9,12,30,18,2.5,W)+p('M4 20H44V38A4 4 0 0 1 40 42H8A4 4 0 0 1 4 38Z',m)+s('M20 29V27A4 4 0 0 1 28 27V29',W,2.6)+r(17,28,14,10,2.5,W)+o(24,33,1.8,m),
+idea:(m,d,l)=>o(24,20,15,l)+p('M24 5A15 15 0 0 1 33 32V36H15V32A15 15 0 0 1 24 5Z',m)+r(16,37,16,4,2,d)+r(19,42,10,4,2,d)+s('M17 19A7 7 0 0 1 23 12',W,3),
+stethoscope:(m,d,l)=>s('M20 26V32A9 9 0 0 0 38 32V27',l)+s('M11 9V17A9 9 0 0 0 29 17V9',m)+r(7,5,8,6,3,d)+r(25,5,8,6,3,d)+o(38,22,7,m)+o(38,22,3,W),
+'test-tube':(m,d,l)=>`<g transform="rotate(28 24 24)">${p('M16 8H32V35A8 8 0 0 1 16 35Z',W)}${p('M16 22H32V35A8 8 0 0 1 16 35Z',m)}${p('M16 8H32V35A8 8 0 0 1 16 35Z','none',`stroke="${d}" stroke-width="2.6"`)}${r(12,4,24,7,3.5,d)}${o(21,29,2,l)}${o(27,35,2.6,l)}</g>`+o(39,9,3,l)+o(43,17,2,m),
+pill:(m,d,l)=>`<g transform="rotate(-45 24 24)">${r(4,14,40,20,10,l)}${p('M24 14H34A10 10 0 0 1 34 34H24Z',m)}${r(9,18,11,4,2,W,'opacity=".85"')}${r(28,18,9,3.4,1.7,W,'opacity=".45"')}</g>`+o(10,11,4,d)+s('M8 11H12',W,1.6),
+siren:(m,d,l)=>s('M24 4V8M8 10L11 13M40 10L37 13M3 23H7M41 23H45',l,3.4)+p('M11 36V25A13 13 0 0 1 37 25V36Z',m)+p('M17 34V25A7 7 0 0 1 24 18',"none",`stroke="${W}" stroke-width="3" stroke-linecap="round" opacity=".75"`)+r(6,35,36,9,4,d)+r(20,38,8,3,1.5,l),
+activity:(m,d,l)=>p(heart,m)+p('M15 7C10 7 5 11 5 17.5C5 21 6 24 8.5 27C10 17 14 11 21 9C19 7.6 17 7 15 7Z',l,'opacity=".6"')+s('M8 24H16L20 16L26 31L30 24H40',W,3.2),
+'bell-ring':(m,d,l)=>o(24,40,5,d)+p('M8 36C12 32 12 28 12 21A12 12 0 0 1 36 21C36 28 36 32 40 36Z',m)+p('M16 30C17 26 16 16 24 12.5',"none",`stroke="${l}" stroke-width="3" stroke-linecap="round"`)+r(21,4,6,6,3,d)+s('M6 14Q7 9 10 6M42 14Q41 9 38 6',l,3),
+'message-square-text':(m,d,l)=>p('M20 18H40A5 5 0 0 1 45 23V34A5 5 0 0 1 40 39H39V45L32 39H20A5 5 0 0 1 15 34V23A5 5 0 0 1 20 18Z',l)+p('M8 5H30A5 5 0 0 1 35 10V23A5 5 0 0 1 30 28H17L9 35V28H8A5 5 0 0 1 3 23V10A5 5 0 0 1 8 5Z',m)+p('M16.5 9.5H21.5V14H26V19H21.5V23.5H16.5V19H12V14H16.5Z',W),
+droplet:(m,d,l)=>p('M24 3C31 13 39 21 39 30A15 15 0 0 1 9 30C9 21 17 13 24 3Z',m)+p('M24 45A15 15 0 0 0 39 30C39 27 38 24 36.5 21C37 33 30 40 19 44Z',d,'opacity=".45"')+p('M21.5 23H26.5V28H31.5V33H26.5V38H21.5V33H16.5V28H21.5Z',W),
+hospital:(m,d,l)=>r(3,20,14,24,2.5,l)+r(31,20,14,24,2.5,l)+r(12,5,24,39,3,m)+p('M22 10H26V14H30V18H26V22H22V18H18V14H22Z',W)+[[17,26],[27,26]].map(a=>r(a[0],a[1],4,5,1,l)).join('')+[[7,25],[7,33],[37,25],[37,33]].map(a=>r(a[0],a[1],4,5,1,W)).join('')+p('M19 44V37A2 2 0 0 1 21 35H27A2 2 0 0 1 29 37V44Z',d),
+clock:(m,d,l)=>o(24,24,20,m)+o(24,24,14.5,W)+p('M24 24V9.5A14.5 14.5 0 0 1 36.5 31.2Z',l)+s('M24 15V24L31 28',d,3.4)+o(24,24,2.4,d),
+house:(m,d,l)=>r(33,8,6,12,1.5,d)+p('M9 22L24 9L39 22V41A3 3 0 0 1 36 44H12A3 3 0 0 1 9 41Z',l)+s('M5 23L24 6.5L43 23',m,5)+p('M24 22C27.5 27 31 30 31 34A7 7 0 0 1 17 34C17 30 20.5 27 24 22Z',"#D9483B")+p('M21 34A3 3 0 0 0 24 37','none',`stroke="${W}" stroke-width="2" stroke-linecap="round"`),
+scan:(m,d,l)=>r(5,4,38,40,6,d)+r(22,9,4,30,2,W)+s('M20 15Q12 14 11 20M28 15Q36 14 37 20M20 22Q12 21 11 27M28 22Q36 21 37 27M20 29Q13 28 12 34M28 29Q35 28 36 34',l,3),
+'folder-heart':(m,d,l)=>p('M4 12A4 4 0 0 1 8 8H18L22 13H40A4 4 0 0 1 44 17V24H4Z',d)+r(9,11,30,20,2.5,W)+p('M4 20H44V38A4 4 0 0 1 40 42H8A4 4 0 0 1 4 38Z',m)+p('M24 38C17 33.5 14.5 30.5 14.5 27.5C14.5 25 16.5 23.5 18.7 23.5C21 23.5 23 25 24 27C25 25 27 23.5 29.3 23.5C31.5 23.5 33.5 25 33.5 27.5C33.5 30.5 31 33.5 24 38Z',W),
+syringe:(m,d,l)=>`<g transform="rotate(45 24 24)">${s('M24 38V47',d,2.6)}${r(16,12,16,26,3,W,`stroke="${m}" stroke-width="2.6"`)}${p('M17.5 22H30.5V35A2 2 0 0 1 28.5 36.7H19.5A2 2 0 0 1 17.5 35Z',m)}${s('M24 4V20',d,3.4)}${s('M17 3H31M13 12H35',d,3.6)}${s('M27 26H31M27 31H31',W,1.8)}</g>`+o(9,38,2.4,l)+o(39,10,0,l),
+'id-card':(m,d,l)=>r(3,9,42,31,5,m)+r(3,9,42,8,4,d)+r(8,21,14,14,3,W)+p('M13.2 23.5H16.8V26.2H19.5V29.8H16.8V32.5H13.2V29.8H10.5V26.2H13.2Z',m)+s('M27 24H39M27 30H36',W,3),
+eye:(m,d,l)=>p('M2 24C8 13 16 9 24 9S40 13 46 24C40 35 32 39 24 39S8 35 2 24Z',W,`stroke="${m}" stroke-width="3.2" stroke-linejoin="round"`)+o(24,24,10,m)+o(24,24,5,d)+o(27.5,20.5,2.4,W),
+smile:(m,d,l)=>p('M24 10C20 6 9 4 7 14C5.5 22 11 26 12 33C13 40 14 44 17 44C21 44 19 32 24 32S27 44 31 44C34 44 35 40 36 33C37 26 42.5 22 41 14C39 4 28 6 24 10Z',W,`stroke="${m}" stroke-width="3" stroke-linejoin="round"`)+p('M12 14C13 10.5 16 10 18.5 10.6',"none",`stroke="${l}" stroke-width="3" stroke-linecap="round"`)+s('M24 10Q27 12.5 30 12',m,2.6)+s('M41 33V41M37 37H45',m,3),
+bone:(m,d,l)=>`<g transform="rotate(45 24 24)">${p('M18 12A6 6 0 1 1 24 6A6 6 0 1 1 30 12L28 18V30L30 36A6 6 0 1 1 24 42A6 6 0 1 1 18 36L20 30V18Z',W,`stroke="${m}" stroke-width="3" stroke-linejoin="round"`)}${s('M24 19V29',l,3.4)}</g>`,
+microscope:(m,d,l)=>r(7,39,34,6,3,d)+s('M30 14A14 14 0 0 1 32 39',m,5)+`<g transform="rotate(-25 20 18)">${r(14,6,12,20,3,m)}${r(16,2,8,6,2,d)}${r(17,26,6,6,2,l)}</g>`+r(10,32,18,4,2,l),
+'shield-check':(m,d,l)=>p('M24 3L41 9V22C41 33 34 41 24 45C14 41 7 33 7 22V9Z',m)+p('M24 3L41 9V22C41 33 34 41 24 45Z',d,'opacity=".45"')+s('M16 24L22 30L33 18',W,4),
+'calendar-days':(m,d,l)=>r(5,8,38,36,6,W,`stroke="${m}" stroke-width="3"`)+p('M5 18V14A6 6 0 0 1 11 8H37A6 6 0 0 1 43 14V18Z',m)+s('M15 4V11M33 4V11',d,4)+[[12,23],[21,23],[30,23],[12,32],[21,32]].map((a,i)=>r(a[0],a[1],6,6,1.6,i==2?m:l)).join(''),
+'hand-heart':(m,d,l)=>p('M26 24C18 19 15 15.5 15 11.5C15 8 17.8 6 20.5 6C23 6 25 7.4 26 9.6C27 7.4 29 6 31.5 6C34.2 6 37 8 37 11.5C37 15.5 34 19 26 24Z',m)+p('M12 30L19 27C22 26 24 29 28 29C32 29 32 34 28 34H22L30 35L40 29C43 27.5 46 31 43.5 33.5L32 42C30 43.4 28 43.5 26 43L12 40Z',l)+r(3,28,10,15,2.5,d),
+footprints:(m,d,l)=>p('M9 22C6 14 9 6 14 6S21 13 19 22Z',m)+p('M10 26H18.5C19 32 17.5 34 14.4 34S10 31 10 26Z',d)+p('M29 30C27 21 29 14 34 14S42 22 39 30Z',l)+p('M29.5 34H38C38 39 36.5 42 33.6 42S29.5 39 29.5 34Z',m),
+download:(m,d,l)=>p('M10 3H29L39 13V40A5 5 0 0 1 34 45H14A5 5 0 0 1 9 40V4Z',l)+p('M29 3L39 13H31A2 2 0 0 1 29 11Z',d)+s('M24 19V34M17 28L24 35L31 28',m,4),
+'circle-check':(m,d,l)=>o(24,24,20,m)+p('M24 4A20 20 0 0 1 24 44C34 38 34 12 24 4Z',d,'opacity=".3"')+s('M15 24L21.5 31L34 17',W,4.4)};
+const ico=(i,c,z)=>D[i]?`<svg width="${z}" height="${z}" viewBox="0 0 48 48">${D[i](...C[c[0]]||C.a)}</svg>`:null;
+
+const g=(id,a,b,v='x1="0" y1="0" x2="1" y2="1"')=>`<linearGradient id="${id}" ${v}><stop stop-color="${a}"/><stop offset="1" stop-color="${b}"/></linearGradient>`;
+const palm=(x,y,k)=>`<g transform="translate(${x} ${y}) scale(${k})"><path d="M-2 0C-1 -14 0 -24 2 -34L5 -33C4 -22 4 -12 4 0Z" fill="#8A6A4A"/><g fill="#2F7D52"><path d="M3 -34C-6 -44 -18 -42 -22 -32C-14 -37 -6 -36 3 -33Z"/><path d="M3 -34C12 -45 24 -42 28 -32C20 -37 12 -36 3 -33Z"/></g><g fill="#48A06F"><path d="M3 -34C-4 -36 -15 -32 -16 -20C-10 -28 -4 -31 3 -33Z"/><path d="M3 -34C10 -36 21 -32 22 -20C16 -28 10 -31 3 -33Z"/><path d="M3 -34C-2 -46 -10 -50 -16 -48C-8 -46 -2 -42 3 -33C6 -44 12 -50 20 -49C12 -46 8 -41 3 -33Z"/></g></g>`;
+const building=(w,h,v=0)=>{const u='h'+(++n),K=[['#7560D6','#FFE3D3','#5F43D2','#D9D1F3','#C2B6EA'],['#FBE0BD','#FFF8EC','#C9772A','#EFDCC2','#DDC3A0'],['#C5DDF2','#F4F9FD','#2E86AB','#D2E3EC','#B4CEDC']][v],win=(x,y,a,b)=>`<rect x="${x}" y="${y}" width="${a}" height="${b}" rx="1.4" fill="url(#${u}g)"/><path d="M${x+a/2} ${y}V${y+b}" stroke="#fff" stroke-width=".9"/>`;
+return `<svg width="${w}" height="${h}" viewBox="0 0 280 130" preserveAspectRatio="xMidYMax slice"><defs>${g(u+'s',K[0],K[1],'x2="0" y2="1"')}${g(u+'g','#5FA9BF','#A9DBE6')}${g(u+'m','#FFFFFF','#E3EEE8')}</defs><rect width="280" height="130" fill="url(#${u}s)"/><circle cx="236" cy="26" r="17" fill="#fff" opacity=".4"/><circle cx="236" cy="26" r="11" fill="#FFE7A6"/>
+<g fill="#fff" opacity=".85"><path d="M22 32a7 7 0 0 1 13-3a6 6 0 0 1 11 3a4 4 0 0 1 0 8H24a4 4 0 0 1-2-8Z"/><path d="M196 46a5 5 0 0 1 9-2a5 5 0 0 1 9 2a3 3 0 0 1 0 6h-17a3 3 0 0 1-1-6Z"/></g>
+<path d="M0 100C40 84 70 92 110 96S220 82 280 98V130H0Z" fill="${K[4]}" opacity=".55"/>
+<rect x="36" y="58" width="74" height="56" fill="${K[3]}"/><rect x="36" y="55" width="74" height="4" fill="${K[4]}"/><rect x="182" y="66" width="64" height="48" fill="${K[3]}"/><rect x="182" y="63" width="64" height="4" fill="${K[4]}"/>
+${[0,1,2].map(a=>[0,1,2].map(i=>win(43+i*21,64+a*15,14,9)).join('')).join('')}${[0,1].map(a=>[0,1,2].map(i=>win(193+i*17,73+a*16,12,9)).join('')).join('')}
+<rect x="102" y="24" width="88" height="90" fill="url(#${u}m)"/><rect x="99" y="20" width="94" height="5" rx="1" fill="${K[2]}"/><rect x="132" y="28" width="28" height="22" rx="4" fill="${K[2]}"/><path d="M143.500 32h5v4.500h4.500v5h-4.500v4.500h-5v-4.500h-4.500v-5h4.500Z" fill="#fff"/>
+${[0,1].map(i=>win(109+i*11,32,8,13)+win(164+i*11,32,8,13)).join('')}${[0,1].map(a=>[0,1,2,3,4].map(i=>win(109+i*15.500,55+a*15,11.500,9)).join('')).join('')}
+<rect x="122" y="86" width="48" height="4" rx="1" fill="${K[2]}"/><rect x="128" y="90" width="36" height="24" fill="#4D93A8"/><path d="M146 90V114M137 90V114M155 90V114" stroke="#fff" stroke-width="1.200"/><path d="M130 112L140 92H146L136 112Z" fill="#fff" opacity=".25"/>
+<rect y="113" width="280" height="17" fill="#7DB08F"/><path d="M126 113H166L186 130H106Z" fill="#E9EFEA"/><path d="M0 122H104M190 122H280" stroke="#99C5A8" stroke-width="2"/>
+<g transform="translate(198 96)"><rect x="0" y="0" width="30" height="16" rx="2.500" fill="#fff" stroke="#C9D8CF"/><path d="M30 4H37L42 10V16H30Z" fill="#fff" stroke="#C9D8CF"/><path d="M32 6H36.500L39.500 10H32Z" fill="#7FB9CB"/><rect x="0" y="10" width="42" height="2.600" fill="#D9483B"/><path d="M13 2.500h3v2.500h2.500v3h-2.500v2h-3v-2h-2.500v-3h2.500Z" fill="#D9483B"/><rect x="24" y="-3" width="6" height="3" rx="1" fill="#2E86AB"/><circle cx="9" cy="17" r="4" fill="#2B2740"/><circle cx="9" cy="17" r="1.600" fill="#C9D8CF"/><circle cx="33" cy="17" r="4" fill="#2B2740"/><circle cx="33" cy="17" r="1.600" fill="#C9D8CF"/></g>
+${palm(22,116,1.05)}${palm(262,117,.95)}<g fill="#4C9A6C"><ellipse cx="60" cy="113" rx="11" ry="6"/><ellipse cx="78" cy="114" rx="9" ry="5"/></g></svg>`};
+module.exports={ico,D,building};

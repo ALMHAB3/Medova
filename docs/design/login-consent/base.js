@@ -1,11 +1,15 @@
 const fs=require('fs');const ic=(n,s=20)=>fs.readFileSync(__dirname+'/node_modules/lucide-static/icons/'+n+'.svg','utf8').replace(/<!--.*?-->/s,'').replace(/class="[^"]*"/,'').replace(/width="24"/,`width="${s}"`).replace(/height="24"/,`height="${s}"`).trim();
 const l=t=>`<span class="ltr">${t}</span>`;
 const stat=`<div class="stat">9:41<span>${ic('signal',16)}${ic('wifi',16)}${ic('battery-full',20)}</span></div>`;
-const top=(t,b=1)=>`<div class="top">${b?`<span class="back">${ic('arrow-right')}</span>`:''}${t}</div>`;
+const A=require('./art'),{obj}=require('./things');
+// colour families of the drawings: violet, blue, orange, red, pink, green
+const TINT={a:'#E9E3FB',b:'#D9EEF6',c:'#FDEBD3',d:'#FCE0DB',e:'#F9E1EE',g:'#DDF2E5'};
+const DUO={stethoscope:['stethoscope','a'],'triangle-alert':['alert','d'],history:['clock','b'],eye:['eye','a'],plus:['add','g'],'user-round':['folder-heart','a'],'shield-check':['shield-check','g'],mail:['mail','b'],phone:['call','g'],lock:['lock','e'],smartphone:['device','a'],monitor:['computer','b'],hospital:['hospital','a'],hourglass:['hourglass','c'],'folder-open':['folder-heart','g'],'circle-check':['circle-check','b'],clock:['clock','c'],pill:['pill','c'],calendar:['calendar-days','c']};
+const top=(t,b=1,o)=>`<div class="top">${b?`<span class="back">${ic('arrow-right')}</span>`:''}${t}${o?`<span class="ob">${obj(o,68)}</span>`:''}</div>`;
 const btn=(t,k='primary',i)=>`<div class="btn ${k}">${i?ic(i):''}${t}</div>`;
 const lnk=(t,k='',i)=>`<div class="lnk ${k}">${i?ic(i):''}${t}</div>`;
 const fld=(la,v,o={})=>`<div class="fld" style="${o.st||''}"><label>${la}</label><div class="in ${o.c||''}">${v===''?`<span class="ph">${o.ph||''}</span>`:`<span>${v}</span>`}${o.i?ic(o.i):''}</div>${o.h?`<div class="hint">${o.h}</div>`:''}${o.e?`<div class="err">${ic('circle-alert',16)}${o.e}</div>`:''}</div>`;
-const tile=(i,k='')=>`<span class="ic ${k}">${ic(i,24)}</span>`;
+const tile=(i,c)=>{const [n,k]=DUO[i],q=TINT[c]?c:k;return `<span class="ic" style="--t:${TINT[q]}">${A.ico(n,q,32)}</span>`};
 const pill=(t,k='',i)=>`<span class="pill ${k}">${i?ic(i,16):''}${t}</span>`;
 const note=(t,i='info')=>`<div class="note">${ic(i,20)}<span>${t}</span></div>`;
 const box=(k,i,h,t='')=>`<div class="box ${k}">${ic(i,24)}<div class="g"><b>${h}</b>${t?`<p>${t}</p>`:''}</div></div>`;
@@ -15,8 +19,12 @@ const steps=n=>`<div class="steps">${[1,2,3].map(i=>`<i class="${i<=n?'on':''}">
 const otp=(v)=>`<div class="otp">${[0,1,2,3,4,5].map(i=>`<span class="${i==v.length?'on':''}">${v[i]||''}</span>`).join('')}</div>`;
 const phone=(cap,inner)=>`<div><div class="cap">${cap}</div><div class="s">${inner}</div></div>`;
 const body=(h,f='')=>`<div class="body">${h}</div>${f?`<div class="foot">${f}</div>`:''}`;
-const big=(i,k='')=>`<div class="big ${k}">${ic(i,40)}</div>`;
-const art=s=>`<svg width="${s}" height="${s*.8}" viewBox="0 0 250 200" fill="none"><circle cx="125" cy="100" r="96" fill="#fff" opacity=".12"/><path d="M58 60a12 12 0 0 1 12-12h36l14 16h60a12 12 0 0 1 12 12v66a12 12 0 0 1-12 12H70a12 12 0 0 1-12-12z" fill="#CFC5F5"/><rect x="58" y="78" width="134" height="80" rx="14" fill="#fff"/><path d="M118 98h14v13h13v14h-13v13h-14v-13h-13v-14h13z" fill="#5F43D2"/><circle cx="190" cy="152" r="26" fill="#E8785F"/><rect x="178" y="149" width="24" height="17" rx="4" fill="#fff"/><path d="M183 149v-5a7 7 0 0 1 14 0v5" stroke="#fff" stroke-width="4"/></svg>`;
+const dots=(c)=>[[8,30,14],[150,18,10],[164,120,12],[-2,118,9],[34,2,7],[128,164,8]].map((d,i)=>`<i style="left:${d[0]}px;top:${d[1]}px;width:${d[2]}px;height:${d[2]}px;background:${['#F2B84B','#E4759C','#8672DA','#5FB6D6','#E8785F','#48A06F'][i]}"></i>`).join('');
+const big=(o,t='a',z=116)=>`<div class="obw" style="--t:${TINT[t]}">${dots()}${obj(o,z)}</div>`;
+const scene=(h,w=390)=>`<div class="scene" style="height:${h}px">${A.building(w,Math.round(w*130/280)).replace('slice','meet')}</div>`;
+const av=(o,z,c='#F9DFDC')=>`<span class="av" style="width:${z}px;height:${z}px;background:${c}">${obj(o,Math.round(z*.74))}</span>`;
+const wc=(t,p,i,c)=>`<div class="wc" style="--t:${TINT[c]}"><b>${t}</b><p class="sm">${p}</p>${A.ico(i,c,48)}</div>`;
+const tc=(i,c,t)=>`<div class="tc" style="background:${TINT[c]}">${A.ico(i,c,40)}<b>${t}</b></div>`;
 const page=(o,h)=>`<div><div class="cap">${o}</div><div class="w">${h}</div></div>`;
 const sec=(id,t,items,w=1754)=>`<section id="${id}"><h1>${t} <small>مدوفا، أسماء وأرقام وهمية</small></h1><div class="grid" style="width:${w}px">${items.join('')}</div></section>`;
-module.exports={ic,l,stat,top,btn,lnk,fld,tile,pill,note,box,row,chev,steps,otp,phone,body,big,art,page,sec};
+module.exports={ic,l,stat,top,btn,lnk,fld,tile,pill,note,box,row,chev,steps,otp,phone,body,big,page,sec,obj,scene,av,wc,tc,TINT,A};
