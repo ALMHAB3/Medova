@@ -94,13 +94,10 @@ jobs:
       - run: flutter build apk --debug
         working-directory: apps/${{ matrix.app }}
 
+  # Both in one job, because GitHub has few computers of this kind.
   ios:
     runs-on: macos-15
     timeout-minutes: 40
-    strategy:
-      fail-fast: false
-      matrix:
-        app: [patient, staff]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -109,4 +106,7 @@ jobs:
       - run: flutter pub get --enforce-lockfile
         working-directory: apps
       - run: flutter build ios --release --no-codesign
-        working-directory: apps/${{ matrix.app }}
+        working-directory: apps/patient
+      - run: flutter build ios --release --no-codesign
+        if: ${{ !cancelled() }}
+        working-directory: apps/staff
