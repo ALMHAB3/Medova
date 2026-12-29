@@ -1,0 +1,22 @@
+name: medova_api
+description: The client of Medova's server, a fake of that server in memory, and the storage of the session.
+publish_to: none
+version: 0.1.0
+resolution: workspace
+
+environment:
+  sdk: ^3.14.4
+
+dependencies:
+  dio: ^5.11.1
+  flutter:
+    sdk: flutter
+  flutter_secure_storage: ^11.2.0
+  shared_preferences: ^2.5.6
+  web: ^1.1.1
+
+dev_dependencies:
+  crypto: ^3.0.7
+  flutter_test:
+    sdk: flutter
+  yaml: ^3.1.4
