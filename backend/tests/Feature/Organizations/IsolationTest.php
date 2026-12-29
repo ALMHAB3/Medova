@@ -298,6 +298,7 @@ class IsolationTest extends TestCase
             'DELETE staff/{membership}' => 'manager',
             'POST staff/{membership}/invitation' => 'manager',
             'POST consent-requests' => 'doctor',
+            'GET consent-requests' => 'doctor',
             'GET consent-requests/{consentRequest}' => 'doctor',
             'GET patients/{patient}/allergies' => 'doctor',
             'POST patients/{patient}/allergies' => 'doctor',

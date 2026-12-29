@@ -556,7 +556,7 @@ class RecordAccessTest extends TestCase
     {
         $withoutRecord = [
             'GET', 'GET contracts', 'POST branches', 'PATCH branches/{branch}', 'GET staff', 'POST staff', 'PATCH staff/{membership}',
-            'DELETE staff/{membership}', 'POST staff/{membership}/invitation', 'POST consent-requests', 'GET consent-requests/{consentRequest}',
+            'DELETE staff/{membership}', 'POST staff/{membership}/invitation', 'POST consent-requests', 'GET consent-requests', 'GET consent-requests/{consentRequest}',
         ];
         $patient = $this->patientId(Actors::patient());
         $organization = Actors::organization();
