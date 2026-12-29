@@ -1,0 +1,37 @@
+{
+  "name": "مدوفا للعاملين",
+  "short_name": "مدوفا",
+  "start_url": ".",
+  "display": "standalone",
+  "background_color": "#F3F1FA",
+  "theme_color": "#5F43D2",
+  "description": "مدوفا للأطباء والعاملين في المؤسسات الصحية",
+  "orientation": "any",
+  "prefer_related_applications": false,
+  "icons": [
+    {
+      "src": "icons/Icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "icons/Icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    },
+    {
+      "src": "icons/Icon-maskable-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "maskable"
+    },
+    {
+      "src": "icons/Icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ],
+  "lang": "ar",
+  "dir": "rtl"
+}
