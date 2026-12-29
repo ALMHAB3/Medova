@@ -1,0 +1,9 @@
+{
+  "private": true,
+  "description": "Drawings of the login and consent screens. npm install, then: node render.js 2 (needs Playwright with Chromium)",
+  "dependencies": {
+    "@fontsource/ibm-plex-sans-arabic": "6.0.0",
+    "lucide-static": "1.96.0",
+    "qrcode-svg": "1.1.0"
+  }
+}
