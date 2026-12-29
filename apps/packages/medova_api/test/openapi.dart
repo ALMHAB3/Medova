@@ -163,6 +163,9 @@ final class OpenApi {
     ];
   }
 
+  static bool _isSameRefusal(JsonMap one, JsonMap other) =>
+      one['code'] == other['code'] && one['message'] == other['message'];
+
   /// Holds one exchange against the description: the address, the request, the status and the answer.
   List<String> exchangeFaults({
     required String method,
@@ -182,6 +185,13 @@ final class OpenApi {
         if (answer.isNotEmpty) '$status has no content',
       ] else
         ...faults(jsonDecode(answer), schema, '$status'),
+      // The words of a refusal are those of an example of this operation. The default answer has none.
+      if (status >= 400 && operation.responses.containsKey(status))
+        if (!Operation.examplesOf(response).values.any(
+          (example) =>
+              _isSameRefusal((example! as JsonMap)['error'] as JsonMap, jsonDecode(answer)['error'] as JsonMap),
+        ))
+          '$status: no example has these words: $answer',
     ].map((fault) => '${operation.id} $fault').toList();
   }
 }

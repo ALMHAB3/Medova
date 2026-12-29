@@ -596,7 +596,7 @@ final class FakeMedovaServer {
       200,
       {
         'otpauth_url':
-            'otpauth://totp/Medova:${Uri.encodeComponent(_mask('sms', user.phone))}?secret=${user.pendingSecret}&issuer=Medova',
+            'otpauth://totp/Medova:${Uri.encodeComponent(_mask('sms', user.phone)).replaceAll('*', '%2A')}?secret=${user.pendingSecret}&issuer=Medova&algorithm=SHA1&digits=6&period=30',
       },
     );
   }
@@ -925,6 +925,7 @@ final class FakeMedovaServer {
 
   /// Opens the record of someone else, or says that it is closed. The patient sees every opening, also if the work failed.
   (int, Object?) _record(_Membership work, String patientId, String action, (int, Object?) Function(_User) open) {
+    _take('record-requests', work.user.id, 60, const Duration(minutes: 1));
     final patient = _users.where((user) => user.patientId == patientId).firstOrNull;
     final consents = _consents.where(
       (item) =>
@@ -1041,8 +1042,9 @@ final class FakeMedovaServer {
     if (substance == null && active.any((item) => item.substance != null)) {
       throw _Refusal.of('allergies_recorded');
     }
-    if (author == patient &&
-        active.where((item) => item.author == patient && (substance == null || item.substance != null)).length >= 100) {
+    if (substance != null &&
+        author == patient &&
+        active.where((item) => item.author == patient && item.substance != null).length >= 100) {
       throw _Refusal.of('too_many_allergies');
     }
     if (substance != null) {
