@@ -1,0 +1,108 @@
+name: Applications
+
+on:
+  push:
+    paths:
+      - apps/**
+      - .github/workflows/apps.yml
+      # The client is tested against the description and against the server itself.
+      - backend/**
+      - infra/dev-env.sh
+      - infra/postgres/**
+      - compose.yaml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: applications-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: apps
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: tool/install-flutter.sh
+      - run: flutter pub get --enforce-lockfile
+      - run: dart format --output=none --set-exit-if-changed .
+      - run: flutter analyze
+      - run: flutter test packages/medova_ui
+      - run: flutter test packages/medova_api
+      - run: flutter test patient
+      - run: flutter test staff
+      - name: The storage of a browser, in a browser
+        run: flutter test --platform chrome test/store_web_test.dart
+        working-directory: apps/packages/medova_api
+      # As docs/runbooks/hosting.md says. The patients' application is for phones alone.
+      - name: Web build of the staff application
+        run: flutter build web --release --no-web-resources-cdn --csp
+        working-directory: apps/staff
+
+  contract:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      COMPOSER_NO_INTERACTION: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: shivammathur/setup-php@c91f2a269170e088f7ac26baf75b2ed61772ce8a # 2.41.0
+        with:
+          php-version: "8.3"
+          extensions: intl, pcntl, pdo_pgsql, redis, sodium
+          coverage: none
+      - run: apps/tool/install-flutter.sh
+      - name: Generate throwaway passwords
+        run: infra/dev-env.sh
+      - name: Start PostgreSQL and Redis
+        run: docker compose up -d --wait
+      - run: composer install --prefer-dist --no-progress
+        working-directory: backend
+      - run: php artisan migrate
+        working-directory: backend
+      - run: flutter pub get --enforce-lockfile
+        working-directory: apps
+      - name: The same tests against the fake and the real server
+        run: apps/packages/medova_api/tool/contract.sh
+
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [patient, staff]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: apps/tool/install-flutter.sh
+      - run: flutter pub get --enforce-lockfile
+        working-directory: apps
+      - run: flutter build apk --debug
+        working-directory: apps/${{ matrix.app }}
+
+  ios:
+    runs-on: macos-15
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [patient, staff]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: apps/tool/install-flutter.sh
+      - run: flutter pub get --enforce-lockfile
+        working-directory: apps
+      - run: flutter build ios --release --no-codesign
+        working-directory: apps/${{ matrix.app }}
